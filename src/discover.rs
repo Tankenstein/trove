@@ -19,7 +19,7 @@ pub struct Found {
 #[derive(Default, Debug)]
 pub struct Discovery {
     pub files: Vec<Found>,
-    pub title_files: Vec<(&'static dyn Agent, PathBuf)>,
+    pub summary_files: Vec<(&'static dyn Agent, PathBuf)>,
 }
 
 pub fn discover(env: &Env) -> Discovery {
@@ -46,9 +46,9 @@ pub fn discover(env: &Env) -> Discovery {
                     });
                 }
             }
-            for file in agent.title_files(root) {
+            for file in agent.summary_files(root) {
                 if first_visit(&mut seen, agent, &file) {
-                    out.title_files.push((agent, file));
+                    out.summary_files.push((agent, file));
                 }
             }
         }

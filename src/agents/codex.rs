@@ -1,12 +1,13 @@
 use std::borrow::Cow;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use memchr::memmem::Finder;
 use serde::Deserialize;
 
 use super::{
-    Agent, Event, Format, Header, Lines, Msg, Role, clean, file_name, finder, is_uuid, lines,
-    prompt, timestamp, walk,
+    Agent, Event, Format, Header, Lines, Msg, Role, Summary, clean, file_name, finder, is_uuid,
+    lines, prompt, timestamp, walk,
 };
 use crate::env::Env;
 
@@ -52,7 +53,7 @@ impl Agent for Codex {
         Format::Lines(self)
     }
 
-    fn title_files(&self, root: &Path) -> Vec<PathBuf> {
+    fn summary_files(&self, root: &Path) -> Vec<PathBuf> {
         let index = root.join("session_index.jsonl");
         if index.is_file() && !self.stores(root).is_empty() {
             vec![index]
@@ -61,16 +62,16 @@ impl Agent for Codex {
         }
     }
 
-    fn titles(&self, data: &[u8]) -> Vec<(String, String)> {
-        #[derive(Deserialize)]
-        struct Entry {
-            id: String,
-            thread_name: Option<String>,
-        }
-        lines(data)
-            .filter_map(|line| serde_json::from_slice::<Entry>(line).ok())
-            .filter_map(|e| Some((e.id, clean(&e.thread_name?)?)))
-            .collect()
+    fn summaries(&self, file: &Path) -> Option<Vec<(String, Summary)>> {
+        let data = fs::read(file).ok()?;
+        let names = thread_names(&data).map(|(id, name)| {
+            let summary = Summary {
+                title: Some(name),
+                ..Summary::default()
+            };
+            (id, summary)
+        });
+        Some(names.collect())
     }
 
     fn resume(&self, id: &str, _file: &Path) -> Vec<String> {
@@ -96,6 +97,18 @@ impl Lines for Codex {
     fn repeats_messages(&self) -> bool {
         true
     }
+}
+
+/// `session_index.jsonl` gets a line each time a thread is named.
+fn thread_names(data: &[u8]) -> impl Iterator<Item = (String, String)> + '_ {
+    #[derive(Deserialize)]
+    struct Entry {
+        id: String,
+        thread_name: Option<String>,
+    }
+    lines(data)
+        .filter_map(|line| serde_json::from_slice::<Entry>(line).ok())
+        .filter_map(|e| Some((e.id, clean(&e.thread_name?)?)))
 }
 
 /// Codex writes the `type` fields first, so the head is enough to classify a line, and huge
@@ -380,10 +393,10 @@ mod tests {
     }
 
     #[test]
-    fn thread_names() {
+    fn names_from_the_session_index() {
         let data = b"{\"id\":\"a\",\"thread_name\":\"First\"}\n{\"id\":\"b\"}\n{\"id\":\"a\",\"thread_name\":\"Renamed\"}\n";
         assert_eq!(
-            Codex.titles(data),
+            thread_names(data).collect::<Vec<_>>(),
             [("a".into(), "First".into()), ("a".into(), "Renamed".into())]
         );
     }

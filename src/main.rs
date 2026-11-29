@@ -8,7 +8,7 @@ use trove::{index, output, resume};
 
 const HELP: &str = "\
 trove: find and resume coding agent chats, from Claude Code, Codex, OpenCode,
-Copilot CLI, Pi and Gemini CLI.
+Copilot CLI, Pi, Gemini CLI and Antigravity CLI.
 
 Usage: trove [words...]
        trove --json [words...]

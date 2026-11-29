@@ -16,9 +16,11 @@ use crate::env::Env;
 use crate::parse::{self, Parsed, State};
 
 /// Bump when parsing changes, so existing indexes are rebuilt.
-const VERSION: &str = "13";
+const VERSION: &str = "14";
 /// Lines longer than this are skipped: compacted history and tool output, not chat text.
 const BLOCK: usize = 8 << 20;
+/// How much of the end of what was read must be unchanged for a file to count as grown.
+const TAIL: u64 = 4096;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMIT_EVERY: Duration = Duration::from_millis(300);
 
@@ -50,6 +52,7 @@ CREATE TABLE sessions(
     state TEXT NOT NULL DEFAULT '',
     UNIQUE(file, chat)
 );
+CREATE INDEX sessions_sid ON sessions(agent, sid);
 CREATE VIRTUAL TABLE fts USING fts5(text, tokenize = 'unicode61 remove_diacritics 2', prefix = '1 2');
 ";
 
@@ -268,7 +271,7 @@ pub fn refresh(
                     continue;
                 }
                 match serde_json::from_str::<State>(&k.state) {
-                    Ok(state) if same_file && found.size >= k.offset => {
+                    Ok(state) if same_file && grew(&found.path, k.offset, state.tail) => {
                         (Some(k.id), k.offset, state, false)
                     }
                     _ => (Some(k.id), 0, State::default(), true),
@@ -296,7 +299,7 @@ pub fn refresh(
         let Some(file) = found.path.to_str().map(str::to_owned) else {
             continue;
         };
-        let print = fingerprint(&[found.path.clone(), PathBuf::from(format!("{file}-wal"))]);
+        let print = fingerprint(&with_wal(&found.path));
         let stored: Option<String> = conn
             .query_row(
                 "SELECT v FROM meta WHERE k = ?1",
@@ -378,18 +381,24 @@ pub fn refresh(
         Ok(())
     })?;
 
-    let files: Vec<PathBuf> = disc.title_files.iter().map(|(_, f)| f.clone()).collect();
+    let files: Vec<PathBuf> = disc
+        .summary_files
+        .iter()
+        .flat_map(|(_, f)| with_wal(f))
+        .collect();
     let fingerprint = fingerprint(&files);
     let reindexed = jobs.iter().any(|j| j.id.is_none() || j.reset);
     let stored: Option<String> = conn
-        .query_row("SELECT v FROM meta WHERE k = 'title_files'", [], |r| {
+        .query_row("SELECT v FROM meta WHERE k = 'summary_files'", [], |r| {
             r.get(0)
         })
         .optional()?;
-    if reindexed || stored.as_deref() != Some(&fingerprint) {
-        w.apply_titles(&disc.title_files)?;
+    // A file that can't be read now, like a busy database, is read again next run.
+    if (reindexed || stored.as_deref() != Some(&fingerprint))
+        && w.apply_summaries(&disc.summary_files)?
+    {
         conn.execute(
-            "INSERT OR REPLACE INTO meta(k, v) VALUES ('title_files', ?1)",
+            "INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_files', ?1)",
             [&fingerprint],
         )?;
     }
@@ -460,25 +469,44 @@ fn read_file(
     let offset = offset.min(len);
     let mut state = state.clone();
     let mut parsed = Parsed::default();
-    let mut stamp = Stamp {
+    let end = if state.hidden {
+        len
+    } else {
+        file.seek(SeekFrom::Start(offset))?;
+        let block = BLOCK.min((len - offset) as usize).max(1);
+        offset
+            + read_blocks((&mut file).take(len - offset), block, |data| {
+                parse::parse(lines, &found.path, data, &mut state, &mut parsed)
+            })?
+    };
+    state.tail = tail(&mut file, end)?;
+    let stamp = Stamp {
         archived: found.archived,
         updated: found.mtime_ns / 1_000_000_000,
         ino: found.ino,
         size: found.size,
         mtime_ns: found.mtime_ns,
-        offset: len,
+        offset: end,
         version: 0,
     };
-    if state.hidden {
-        return Ok((parsed, state, stamp));
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let block = BLOCK.min((len - offset) as usize).max(1);
-    let consumed = read_blocks(file.take(len - offset), block, |data| {
-        parse::parse(lines, &found.path, data, &mut state, &mut parsed)
-    })?;
-    stamp.offset = offset + consumed;
     Ok((parsed, state, stamp))
+}
+
+/// Whether a file still has what was read of it. Some agents rewrite a chat's file in place,
+/// like agy when a chat is rewound.
+fn grew(path: &Path, offset: u64, expected: u64) -> bool {
+    File::open(path)
+        .and_then(|mut f| tail(&mut f, offset))
+        .is_ok_and(|t| t == expected)
+}
+
+/// A hash of the `TAIL` bytes before `end`.
+fn tail(file: &mut File, end: u64) -> io::Result<u64> {
+    let start = end.saturating_sub(TAIL);
+    let mut buf = vec![0; (end - start) as usize];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut buf)?;
+    Ok(parse::fnv(&buf))
 }
 
 fn read_blocks(
@@ -534,6 +562,13 @@ fn fill(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// A database and its write-ahead log, which has its latest changes.
+fn with_wal(path: &Path) -> [PathBuf; 2] {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    [path.to_owned(), wal.into()]
 }
 
 fn fingerprint(files: &[PathBuf]) -> String {
@@ -626,12 +661,12 @@ impl<'c> Writer<'c> {
                 "UPDATE sessions SET
                     archived = ?2,
                     sid = CASE WHEN ?3 <> '' THEN ?3 ELSE sid END,
-                    cwd = ?4,
+                    cwd = CASE WHEN ?4 <> '' THEN ?4 ELSE cwd END,
                     title = CASE WHEN ?5 <> '' THEN ?5 ELSE title END,
                     auto_title = CASE WHEN ?6 <> '' THEN ?6 ELSE auto_title END,
                     first_prompt = CASE WHEN first_prompt = '' THEN ?7 ELSE first_prompt END,
                     n_user = n_user + ?8,
-                    hidden = ?9,
+                    hidden = hidden OR ?9,
                     updated = ?10, ino = ?11, size = ?12, mtime_ns = ?13, offset = ?14, state = ?15,
                     last_prompt = CASE WHEN ?16 <> '' THEN ?16 ELSE last_prompt END,
                     model = CASE WHEN ?17 <> '' THEN ?17 ELSE model END,
@@ -705,24 +740,35 @@ impl<'c> Writer<'c> {
         Ok(())
     }
 
-    fn apply_titles(&mut self, files: &[(&'static dyn Agent, PathBuf)]) -> Result<()> {
-        let mut titles = HashMap::new();
+    /// Returns whether every file could be read.
+    fn apply_summaries(&mut self, files: &[(&'static dyn Agent, PathBuf)]) -> Result<bool> {
+        let mut summaries = HashMap::new();
+        let mut complete = true;
         for (agent, file) in files {
-            let Ok(data) = fs::read(file) else { continue };
-            for (sid, title) in agent.titles(&data) {
-                titles.insert((agent.name(), sid), title);
+            match agent.summaries(file) {
+                Some(list) => summaries.extend(
+                    list.into_iter()
+                        .map(|(sid, summary)| ((agent.name(), sid), summary)),
+                ),
+                None => complete = false,
             }
         }
         let mut update = self.conn.prepare_cached(
-            "UPDATE sessions SET title = ?1 WHERE agent = ?2 AND sid = ?3 AND title <> ?1 RETURNING id",
+            "UPDATE sessions
+             SET title = COALESCE(?3, title), cwd = COALESCE(?4, cwd), hidden = hidden OR ?5
+             WHERE agent = ?1 AND sid = ?2
+                AND (title, cwd, hidden) <> (COALESCE(?3, title), COALESCE(?4, cwd), hidden OR ?5)
+             RETURNING id",
         )?;
-        for ((agent, sid), title) in &titles {
-            let ids = update.query_map(params![title, agent, sid], |r| r.get::<_, i64>(0))?;
+        for ((agent, sid), s) in &summaries {
+            let ids = update.query_map(params![agent, sid, s.title, s.cwd, s.hidden], |r| {
+                r.get::<_, i64>(0)
+            })?;
             for id in ids {
                 self.touched.push(id?);
             }
         }
-        Ok(())
+        Ok(complete)
     }
 }
 

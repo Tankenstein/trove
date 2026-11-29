@@ -320,6 +320,31 @@ fn replaced_and_deleted_files() {
 }
 
 #[test]
+fn files_rewritten_in_place_are_read_again() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let path = home.claude(
+        ".claude",
+        &shop,
+        &id(1),
+        &[claude::user("plan kiwi", &shop)],
+    );
+    home.refresh();
+
+    // Same file, and the old end falls on a line break, like a chat rewound and continued.
+    write_lines(
+        &path,
+        &[
+            claude::user("plan lime", &shop),
+            claude::assistant("go on", &shop),
+        ],
+    );
+    let conn = home.refresh();
+    assert!(titles(&conn, "kiwi").is_empty());
+    assert_eq!(messages(&conn, "plan lime"), ["plan lime", "go on"]);
+}
+
+#[test]
 fn titles_follow_renames() {
     let home = Home::new();
     let shop = home.project("shop");

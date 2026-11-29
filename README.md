@@ -1,7 +1,8 @@
 # trove
 
 Find any coding agent chat on your machine (Claude Code, Codex, OpenCode, Copilot CLI, Pi,
-Gemini CLI) and pick up where you left off: in the right folder, with the conversation resumed.
+Gemini CLI, Antigravity CLI) and pick up where you left off: in the right folder, with the
+conversation resumed.
 
 ```
 $ trove stripe webhook
@@ -112,6 +113,7 @@ chat's folder, then runs the agent's own resume command.
 | Copilot CLI* | `~/.copilot/session-state/<id>/events.jsonl` (or under `$COPILOT_HOME`), titled by `workspace.yaml` | `copilot --resume=<id>` |
 | Pi* | `~/.pi/agent/sessions/<folder>/<time>_<id>.jsonl` (or under `$PI_CODING_AGENT_DIR`) | `pi --session <file>` |
 | Gemini CLI* | `~/.gemini/tmp/<project>/chats/session-*.jsonl` (or under `$GEMINI_CLI_HOME`), Gemini CLI 0.39 and later | `gemini --resume <id>` |
+| Antigravity CLI | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`, titled and placed by `conversation_summaries.db` | `agy --conversation <id>` |
 
 \* Untested: written from each agent's source code and docs, and tested only against files and
 databases made to match them, not against a real install. Reports and fixes are welcome.
@@ -130,11 +132,12 @@ files, environment details, system reminders) and compacted history replays are 
 macOS, `~/.cache/trove/index.db` on Linux), readable only by you. It never writes to the
 agents' files, and opens their databases read-only.
 
-Each launch checks every chat file's size and modification time against the index. Chat files
-are only ever appended to, so a grown file is read only from where the last run stopped; files
-that were replaced are read again, and deleted ones are dropped. A database is looked at again
-only when it changed, and then only its changed chats are read. Typically this takes a few
-milliseconds. The picker shows results immediately and refreshes them when the update finishes.
+Each launch checks every chat file's size and modification time against the index. A file
+that grew is read only from where the last run stopped, once the end of what was read is found
+unchanged; files that were replaced or rewritten are read again, and deleted ones are dropped.
+A database is looked at again only when it changed, and then only its changed chats are read.
+Typically this takes a few milliseconds. The picker shows results immediately and refreshes
+them when the update finishes.
 
 The index is only a cache: delete it any time and it's rebuilt on the next run. The first build
 takes a second or two, even for tens of gigabytes of chats.

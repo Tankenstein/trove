@@ -155,6 +155,87 @@ fn gemini() {
     );
 }
 
+#[test]
+fn agy() {
+    let home = Home::new();
+    let shop = home.project("my shop");
+    let root = home.path().join(".gemini/antigravity-cli");
+    let transcript = |id: &str| {
+        root.join("brain")
+            .join(id)
+            .join(".system_generated/logs/transcript_full.jsonl")
+    };
+    let user = |text: &str| {
+        json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-01-02T03:04:05Z",
+               "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nopen files\n</ADDITIONAL_METADATA>")})
+        .to_string()
+    };
+    let (id, subagent) = (common::id(1), common::id(2));
+    let path = transcript(&id);
+    write_lines(
+        &path,
+        &[
+            user("checkout charges twice"),
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": "gemini-4", "tool_calls": [{"name": "run_command"}]}).to_string(),
+            json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "content": "tool output"}).to_string(),
+            json!({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": "gemini-4", "content": "Made the charge idempotent."}).to_string(),
+        ],
+    );
+    write_lines(&transcript(&subagent), &[user("a subagent's task")]);
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, "idempotent"), ["checkout charges twice"]);
+
+    let db = Connection::open(root.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,
+             title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL,
+             parent_conversation_id TEXT NOT NULL DEFAULT '')",
+    )
+    .unwrap();
+    let uris = json!([format!("file://{}", shop.replace(' ', "%20"))]).to_string();
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, 'Double charges', ?2, ''), (?3, '', ?2, ?1)",
+        params![id, uris, subagent],
+    )
+    .unwrap();
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, ""), ["Double charges"]);
+    assert_eq!(
+        messages(&conn, "Double charges"),
+        ["checkout charges twice", "Made the charge idempotent."]
+    );
+    let s = &search::load(&conn).unwrap()[0];
+    assert_eq!(
+        (s.sid.as_str(), s.model.as_str(), s.started),
+        (id.as_str(), "gemini-4", 1_767_323_045)
+    );
+    assert_eq!(
+        resume_command(&conn, "Double charges"),
+        format!("cd '{shop}' && agy --conversation {id}")
+    );
+
+    db.execute(
+        "UPDATE conversation_summaries SET title = 'Idempotent charges'",
+        [],
+    )
+    .unwrap();
+    append(&path, &[user("and refunds?")]);
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, "refunds"), ["Idempotent charges"]);
+    assert_eq!(
+        resume_command(&conn, "Idempotent charges"),
+        format!("cd '{shop}' && agy --conversation {id}")
+    );
+
+    drop(db);
+    fs::remove_file(root.join("conversation_summaries.db")).unwrap();
+    write_lines(&transcript(&common::id(3)), &[user("a newer chat")]);
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, "newer"), ["a newer chat"]);
+    assert_eq!(titles(&conn, "refunds"), ["Idempotent charges"]);
+}
+
 /// An OpenCode database with the tables and columns trove reads.
 fn opencode_db(path: &Path) -> Connection {
     fs::create_dir_all(path.parent().unwrap()).unwrap();

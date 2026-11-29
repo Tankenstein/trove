@@ -2,12 +2,15 @@ use std::borrow::Cow;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::env::Env;
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod copilot;
@@ -23,6 +26,7 @@ pub static AGENTS: &[&dyn Agent] = &[
     &copilot::Copilot,
     &pi::Pi,
     &gemini::Gemini,
+    &agy::Agy,
 ];
 
 pub fn by_name(name: &str) -> Option<&'static dyn Agent> {
@@ -44,13 +48,15 @@ pub trait Agent: Sync {
 
     fn format(&self) -> Format<'_>;
 
-    /// Files holding chat titles, read with `titles` whenever they change.
-    fn title_files(&self, _root: &Path) -> Vec<PathBuf> {
+    /// Files that say more about chats than the chats' own files, like names given later. Read
+    /// with `summaries` whenever they change.
+    fn summary_files(&self, _root: &Path) -> Vec<PathBuf> {
         Vec::new()
     }
 
-    fn titles(&self, _data: &[u8]) -> Vec<(String, String)> {
-        Vec::new()
+    /// By chat id; later entries win. `None` if the file can't be read now.
+    fn summaries(&self, _file: &Path) -> Option<Vec<(String, Summary)>> {
+        Some(Vec::new())
     }
 
     fn model_label(&self, model: &str) -> String {
@@ -158,6 +164,22 @@ pub struct Chat {
     pub archived: bool,
     pub hidden: bool,
     pub messages: Vec<(Role, String)>,
+}
+
+/// What a summary file says about a chat. Only what's given replaces what the chat's file says.
+#[derive(Debug, Default)]
+pub struct Summary {
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub hidden: bool,
+}
+
+/// Read-only, since the agent may be writing to it.
+pub fn open_db(db: &Path) -> Option<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db, flags).ok()?;
+    conn.busy_timeout(Duration::from_secs(2)).ok()?;
+    Some(conn)
 }
 
 /// The most text kept of a message.

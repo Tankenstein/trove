@@ -17,6 +17,8 @@ pub struct State {
     pub cwd: String,
     pub hidden: bool,
     pub recent: Vec<u64>,
+    /// A hash of the end of what was read, to tell next time that the file only grew.
+    pub tail: u64,
 }
 
 #[derive(Default, Debug)]
@@ -179,14 +181,18 @@ fn chunks(body: &[u8], size: usize) -> Vec<&[u8]> {
     out
 }
 
-/// FNV-1a: stable across Rust versions, because the hashes are stored.
 fn hash(role: Role, text: &str) -> u64 {
     let tag: &[u8] = match role {
         Role::User => b"u",
         Role::Assistant => b"a",
     };
+    fnv(tag.iter().chain(text.as_bytes()))
+}
+
+/// FNV-1a: stable across Rust versions, because the hashes are stored.
+pub fn fnv<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in tag.iter().chain(text.as_bytes()) {
+    for &b in bytes {
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }

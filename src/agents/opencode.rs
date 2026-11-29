@@ -1,10 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 
-use super::{Agent, Chat, Database, Format, Role, file_name, short_model};
+use super::{Agent, Chat, Database, Format, Role, file_name, open_db, short_model};
 use crate::env::Env;
 
 pub struct OpenCode;
@@ -64,7 +63,7 @@ impl Database for OpenCode {
     /// Each session with its last update and, where the database has one, the sequence number
     /// of its latest event, which also moves while a reply streams in.
     fn versions(&self, db: &Path) -> Option<Vec<(String, i64)>> {
-        let conn = open(db)?;
+        let conn = open_db(db)?;
         let queries = [
             "SELECT s.id, s.time_updated, COALESCE(MAX(e.seq), 0) FROM session s
              LEFT JOIN event_sequence e ON e.aggregate_id = s.id GROUP BY s.id",
@@ -84,7 +83,7 @@ impl Database for OpenCode {
     }
 
     fn read(&self, db: &Path, id: &str) -> Option<Chat> {
-        let conn = open(db)?;
+        let conn = open_db(db)?;
         let session = conn
             .query_row(
                 "SELECT directory, title, time_created, time_updated, time_archived, parent_id, model
@@ -170,14 +169,6 @@ impl Database for OpenCode {
         chat.messages.retain(|(_, text)| !text.trim().is_empty());
         Some(chat)
     }
-}
-
-/// Read-only, since opencode may be writing to it.
-fn open(db: &Path) -> Option<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(db, flags).ok()?;
-    conn.busy_timeout(Duration::from_secs(2)).ok()?;
-    Some(conn)
 }
 
 /// The model's id from a `{"id": …, "providerID": …}` column.
