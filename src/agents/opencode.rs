@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 
-use super::{Agent, Chat, Database, Format, Role, file_name, open_db, short_model};
+use super::{Agent, Chat, Database, Format, Role, clean, file_name};
 use crate::env::Env;
 
 pub struct OpenCode;
@@ -19,8 +19,8 @@ impl Agent for OpenCode {
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
         let data = env
-            .var("XDG_DATA_HOME")
-            .map_or_else(|| env.home.join(".local/share"), Path::to_owned);
+            .path_var("XDG_DATA_HOME")
+            .unwrap_or_else(|| env.home.join(".local/share"));
         vec![data.join("opencode")]
     }
 
@@ -50,10 +50,6 @@ impl Agent for OpenCode {
         Format::Database(self)
     }
 
-    fn model_label(&self, model: &str) -> String {
-        short_model(model)
-    }
-
     fn resume(&self, id: &str, _file: &Path) -> Vec<String> {
         vec!["opencode".into(), "--session".into(), id.into()]
     }
@@ -62,49 +58,57 @@ impl Agent for OpenCode {
 impl Database for OpenCode {
     /// Each session with its last update and, where the database has one, the sequence number
     /// of its latest event, which also moves while a reply streams in.
-    fn versions(&self, db: &Path) -> Option<Vec<(String, i64)>> {
-        let conn = open_db(db)?;
+    fn versions(&self, conn: &Connection) -> Option<Vec<(String, i64)>> {
         let queries = [
-            "SELECT s.id, s.time_updated, COALESCE(MAX(e.seq), 0) FROM session s
+            "SELECT s.id, COALESCE(s.time_updated, 0), COALESCE(MAX(e.seq), 0), COALESCE(s.time_archived, 0)
+             FROM session s
              LEFT JOIN event_sequence e ON e.aggregate_id = s.id GROUP BY s.id",
-            "SELECT s.id, s.time_updated,
-                    COALESCE((SELECT MAX(p.time_updated) FROM part p WHERE p.session_id = s.id), 0)
+            "SELECT s.id, COALESCE(s.time_updated, 0),
+                    COALESCE((SELECT MAX(p.time_updated) FROM part p WHERE p.session_id = s.id), 0),
+                    COALESCE(s.time_archived, 0)
              FROM session s",
-            "SELECT id, time_updated, 0 FROM session",
+            "SELECT id, COALESCE(time_updated, 0), 0, COALESCE(time_archived, 0) FROM session",
+            "SELECT s.id, COALESCE(s.time_updated, 0),
+                    COALESCE((SELECT MAX(p.time_updated) FROM part p WHERE p.session_id = s.id), 0),
+                    0
+             FROM session s",
+            "SELECT id, COALESCE(time_updated, 0), 0, 0 FROM session",
         ];
         queries.iter().find_map(|sql| {
             let mut stmt = conn.prepare(sql).ok()?;
             let rows = stmt.query_map([], |r| {
-                let (id, updated, seq): (String, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
-                Ok((id, updated.wrapping_mul(1_000_003) ^ seq))
+                let (id, updated, seq, archived): (String, i64, i64, i64) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                let version = updated
+                    .wrapping_mul(1_000_003)
+                    .wrapping_add(archived.wrapping_mul(31))
+                    ^ seq;
+                Ok((id, version))
             });
             rows.ok()?.collect::<rusqlite::Result<Vec<_>>>().ok()
         })
     }
 
-    fn read(&self, db: &Path, id: &str) -> Option<Chat> {
-        let conn = open_db(db)?;
-        let session = conn
-            .query_row(
-                "SELECT directory, title, time_created, time_updated, time_archived, parent_id, model
-                 FROM session WHERE id = ?1",
-                [id],
-                |r| {
-                    Ok(Session {
-                        directory: r.get(0)?,
-                        title: r.get(1)?,
-                        created: r.get(2)?,
-                        updated: r.get(3)?,
-                        archived: r.get(4)?,
-                        parent: r.get(5)?,
-                        model: r.get(6)?,
-                    })
-                },
-            )
-            .optional()
-            .ok()??;
+    fn read(&self, conn: &Connection, id: &str) -> Option<Chat> {
+        let session = read_session(conn, id)?;
+        let mut chat = Chat {
+            cwd: session.directory.unwrap_or_default(),
+            title: session
+                .title
+                .filter(|t| !t.starts_with("New session - "))
+                .and_then(|t| clean(&t)),
+            model: session.model.as_deref().and_then(model_of),
+            started: session.created.map(|ms| ms / 1000),
+            updated: session.updated.unwrap_or(0) / 1000,
+            archived: session.archived.is_some(),
+            hidden: session.parent.is_some(),
+            messages: Vec::new(),
+        };
+        if chat.hidden {
+            return Some(chat);
+        }
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT m.id, m.data, p.data FROM message m JOIN part p ON p.message_id = m.id
                  WHERE m.session_id = ?1 ORDER BY m.time_created, m.id, p.id",
             )
@@ -113,25 +117,16 @@ impl Database for OpenCode {
             .query_map([id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
                 ))
             })
             .ok()?;
-
-        let mut chat = Chat {
-            cwd: session.directory.unwrap_or_default(),
-            title: session.title.filter(|t| !t.starts_with("New session - ")),
-            model: session.model.as_deref().and_then(model_of),
-            started: session.created.map(|ms| ms / 1000),
-            updated: session.updated.unwrap_or(0) / 1000,
-            archived: session.archived.is_some(),
-            hidden: session.parent.is_some(),
-            messages: Vec::new(),
-        };
         let mut current: Option<(String, Role, Vec<String>)> = None;
         for row in rows {
-            let (message_id, message, part) = row.ok()?;
+            let (message_id, Some(message), Some(part)) = row.ok()? else {
+                continue;
+            };
             let Ok(message) = serde_json::from_str::<Message>(&message) else {
                 continue;
             };
@@ -143,8 +138,10 @@ impl Database for OpenCode {
                 }
                 _ => continue,
             };
-            if role == Role::Assistant && message.model_id.is_some() {
-                chat.model = message.model_id;
+            if role == Role::Assistant
+                && let Some(model) = message.model_id.as_deref().and_then(clean)
+            {
+                chat.model = Some(model);
             }
             if current.as_ref().is_none_or(|(m, _, _)| *m != message_id) {
                 chat.messages.extend(
@@ -171,6 +168,37 @@ impl Database for OpenCode {
     }
 }
 
+fn read_session(conn: &Connection, id: &str) -> Option<Session> {
+    let queries = [
+        "SELECT directory, title, time_created, time_updated, time_archived, parent_id, model
+         FROM session WHERE id = ?1",
+        "SELECT directory, title, time_created, time_updated, time_archived, parent_id, NULL
+         FROM session WHERE id = ?1",
+        "SELECT directory, title, time_created, time_updated, NULL, parent_id, NULL
+         FROM session WHERE id = ?1",
+    ];
+    for sql in queries {
+        let Ok(mut stmt) = conn.prepare_cached(sql) else {
+            continue;
+        };
+        return stmt
+            .query_row([id], |r| {
+                Ok(Session {
+                    directory: r.get(0)?,
+                    title: r.get(1)?,
+                    created: r.get(2)?,
+                    updated: r.get(3)?,
+                    archived: r.get(4)?,
+                    parent: r.get(5)?,
+                    model: r.get(6)?,
+                })
+            })
+            .optional()
+            .ok()?;
+    }
+    None
+}
+
 /// The model's id from a `{"id": …, "providerID": …}` column.
 fn model_of(json: &str) -> Option<String> {
     #[derive(Deserialize)]
@@ -180,7 +208,7 @@ fn model_of(json: &str) -> Option<String> {
         model_id: Option<String>,
     }
     let model = serde_json::from_str::<Model>(json).ok()?;
-    model.id.or(model.model_id)
+    model.id.or(model.model_id).as_deref().and_then(clean)
 }
 
 struct Session {

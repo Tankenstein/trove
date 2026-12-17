@@ -344,11 +344,17 @@ fn closing_the_pipe_early_is_fine() {
 fn piped_output_never_carries_terminal_escapes() {
     let home = Home::new();
     let dir = home.project("esc\x1b[31mred\x07");
+    let bad_model = json!({
+        "type": "assistant",
+        "message": {"role": "assistant", "model": "bad\x1b[31mmodel", "content": [{"type": "text", "text": "ok"}]},
+        "cwd": dir,
+    })
+    .to_string();
     home.claude(
         ".claude",
         &dir,
         &id(1),
-        &[claude::user("title \x1b]0;pwned\x07 here", &dir)],
+        &[claude::user("title \x1b]0;pwned\x07 here", &dir), bad_model],
     );
     let out = home.trove().output().unwrap();
     let text = stdout(&out);

@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Agent, Event, Format, Header, Lines, Msg, Role, clean, file_name, finder, lines, prompt,
-    text_of, timestamp, walk,
+    Agent, Event, Format, Header, Lines, Msg, Role, clean, file_name, finder, prompt, text_of,
+    timestamp,
 };
 use crate::env::Env;
 
@@ -29,7 +29,7 @@ impl Agent for Gemini {
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
         let mut roots: Vec<PathBuf> = env
-            .var("GEMINI_CLI_HOME")
+            .path_var("GEMINI_CLI_HOME")
             .map(|home| home.join(".gemini"))
             .into_iter()
             .collect();
@@ -50,13 +50,21 @@ impl Agent for Gemini {
 
     /// `<project>/chats/session-*.jsonl`. Subagents' chats are a level deeper.
     fn chats(&self, store: &Path, found: &mut dyn FnMut(PathBuf)) {
-        walk(store, 2, &mut |path| {
-            let name = file_name(&path);
-            let in_chats = path.parent().is_some_and(|p| file_name(p) == "chats");
-            if in_chats && name.starts_with("session-") && name.ends_with(".jsonl") {
-                found(path);
+        let Ok(projects) = fs::read_dir(store) else {
+            return;
+        };
+        for project in projects.flatten() {
+            let Ok(chats) = fs::read_dir(project.path().join("chats")) else {
+                continue;
+            };
+            for entry in chats.flatten() {
+                let path = entry.path();
+                let name = file_name(&path);
+                if name.starts_with("session-") && name.ends_with(".jsonl") {
+                    found(path);
+                }
             }
-        });
+        }
     }
 
     fn format(&self) -> Format<'_> {
@@ -76,11 +84,8 @@ impl Lines for Gemini {
 
     /// The header line has the session's id and start; the project's folder is recorded next
     /// to its `chats` folder.
-    fn header(&self, file: &Path, data: &[u8]) -> Header {
-        let Some(meta) = lines(data)
-            .next()
-            .and_then(|l| serde_json::from_slice::<Meta>(l).ok())
-        else {
+    fn start_header(&self, file: &Path, first_line: &[u8]) -> Header {
+        let Ok(meta) = serde_json::from_slice::<Meta>(first_line) else {
             return Header::default();
         };
         let cwd = file
@@ -98,9 +103,10 @@ impl Lines for Gemini {
 
     fn line(&self, b: &[u8]) -> Option<Event> {
         let has = |f: &Finder| f.find(b).is_some();
-        if has(&SET) {
-            let l: Set = serde_json::from_slice(b).ok()?;
-            return clean(&l.set?.summary?).map(Event::AutoTitle);
+        if has(&SET)
+            && let Ok(Set { set: Some(s) }) = serde_json::from_slice::<Set>(b)
+        {
+            return s.summary.as_deref().and_then(clean).map(Event::AutoTitle);
         }
         if !(has(&USER) || has(&GEMINI)) {
             return None;
@@ -118,7 +124,7 @@ impl Lines for Gemini {
         };
         let text = typed.or_else(|| l.content.and_then(text_of))?;
         let text = match role {
-            Role::User if text.starts_with(['/', '?']) => return None,
+            Role::User if is_command(&text) => return None,
             Role::User => prompt(&text)?,
             Role::Assistant => clean(&text)?,
         };
@@ -134,6 +140,21 @@ impl Lines for Gemini {
     fn repeats_messages(&self) -> bool {
         true
     }
+}
+
+fn is_command(text: &str) -> bool {
+    let t = text.trim();
+    if t == "?" {
+        return true;
+    }
+    let Some(rest) = t.strip_prefix('/') else {
+        return false;
+    };
+    let cmd = rest.split_whitespace().next().unwrap_or("");
+    !cmd.is_empty()
+        && cmd
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[derive(Deserialize)]
@@ -192,6 +213,22 @@ mod tests {
         assert_eq!(msg(tool_result), None);
         let command = r#"{"id":"m4","type":"user","content":[{"text":"/chat save"}]}"#;
         assert_eq!(msg(command), None);
+        let help = r#"{"id":"m4b","type":"user","content":[{"text":"?"}]}"#;
+        assert_eq!(msg(help), None);
+        let path_prompt =
+            r#"{"id":"m4c","type":"user","content":[{"text":"/src/main.rs panics on startup"}]}"#;
+        assert_eq!(
+            msg(path_prompt),
+            Some((Role::User, "/src/main.rs panics on startup".into()))
+        );
+        let question = r#"{"id":"m4d","type":"user","content":[{"text":"??? what broke"}]}"#;
+        assert_eq!(msg(question), Some((Role::User, "??? what broke".into())));
+        let mongo =
+            r#"{"id":"m4e","type":"user","content":[{"text":"fix MongoDB \"$set\" update"}]}"#;
+        assert_eq!(
+            msg(mongo),
+            Some((Role::User, "fix MongoDB \"$set\" update".into()))
+        );
         let context = r#"{"id":"m5","type":"user","content":[{"text":"<session_context>cwd</session_context>"}]}"#;
         assert_eq!(msg(context), None);
         let file = r#"{"id":"m6","type":"user","content":[{"text":"explain @a.rs"},{"text":"--- Content from referenced files ---"}],"displayContent":[{"text":"explain @a.rs"}]}"#;
@@ -220,7 +257,7 @@ mod tests {
         fs::write(dir.path().join("shop/.project_root"), "/home/a/shop\n").unwrap();
         let path = chats.join("session-2026-01-02T03-04-3f2a9b1c.jsonl");
         let header = br#"{"sessionId":"3f2a9b1c-0000-4000-8000-000000000000","projectHash":"ab","startTime":"2026-01-02T03:04:05Z","lastUpdated":"t","kind":"main"}"#;
-        let h = Gemini.header(&path, header);
+        let h = Gemini.start_header(&path, header);
         assert_eq!(h.cwd.as_deref(), Some("/home/a/shop"));
         assert_eq!(
             h.id.as_deref(),

@@ -8,7 +8,7 @@ use crate::env::Env;
 const ZSH: &str = r#"# Installed by trove. Lets trove leave your shell in the chat's folder.
 trove() {
   local f cmd code
-  f=$(mktemp "${TMPDIR:-/tmp}/trove.XXXXXX") || return
+  f=$(command mktemp "${TMPDIR:-/tmp}/trove.XXXXXX") || return
   TROVE_CMD_FILE=$f command trove "$@"
   code=$?
   cmd=$(<"$f")
@@ -22,7 +22,7 @@ trove() {
 const BASH: &str = r#"# Installed by trove. Lets trove leave your shell in the chat's folder.
 trove() {
   local f cmd code
-  f=$(mktemp "${TMPDIR:-/tmp}/trove.XXXXXX") || return
+  f=$(command mktemp "${TMPDIR:-/tmp}/trove.XXXXXX") || return
   TROVE_CMD_FILE=$f command trove "$@"
   code=$?
   cmd=$(<"$f")
@@ -35,10 +35,12 @@ trove() {
 
 const FISH: &str = r#"# Installed by trove. Lets trove leave your shell in the chat's folder.
 function trove --description 'Find and resume coding agent chats'
-    set -l f (mktemp -t trove.XXXXXX); or return
+    set -l tmp /tmp
+    set -q TMPDIR; and test -n "$TMPDIR"; and set tmp "$TMPDIR"
+    set -l f (command mktemp "$tmp/trove.XXXXXX"); or return
     TROVE_CMD_FILE=$f TROVE_SHELL=fish command trove $argv
     set -l code $status
-    set -l cmd (cat $f)
+    set -l cmd (command cat $f | string collect)
     command rm -f -- $f
     test -n "$cmd"; or return $code
     builtin history append -- "$cmd" 2>/dev/null
@@ -106,7 +108,11 @@ impl Setup {
         let (hook, rc) = match shell {
             Shell::Zsh => (
                 dir.join("hook.zsh"),
-                Some(env.var("ZDOTDIR").unwrap_or(home).join(".zshrc")),
+                Some(
+                    env.path_var("ZDOTDIR")
+                        .unwrap_or_else(|| home.clone())
+                        .join(".zshrc"),
+                ),
             ),
             Shell::Bash if cfg!(target_os = "macos") => {
                 (dir.join("hook.bash"), Some(home.join(".bash_profile")))
@@ -138,7 +144,15 @@ impl Setup {
     fn installed(&self) -> bool {
         match &self.rc {
             Some(rc) => {
-                fs::read_to_string(rc).is_ok_and(|s| s.contains(&*self.hook.to_string_lossy()))
+                let tail = self
+                    .hook
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| format!("trove/{n}"));
+                fs::read_to_string(rc).is_ok_and(|s| {
+                    s.contains(&*self.hook.to_string_lossy())
+                        || tail.as_deref().is_some_and(|t| s.contains(t))
+                })
             }
             None => self.hook.exists(),
         }
@@ -199,9 +213,13 @@ pub fn offer(env: &Env) {
             eprintln!("Done. New terminals will stay in the chat's folder.")
         }
         Ok(()) => eprintln!("Done. Takes effect the next time you run trove."),
-        Err(e) => eprintln!(
+        Err(e) if setup.rc.is_some() => eprintln!(
             "Couldn't set it up ({e}). Add this line to your shell config yourself:\n  {}",
             setup.rc_line()
+        ),
+        Err(e) => eprintln!(
+            "Couldn't write {} ({e}).",
+            tilde(&setup.hook.to_string_lossy(), env.home_str())
         ),
     }
 }

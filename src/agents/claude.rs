@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Agent, Event, Format, Header, Lines, Msg, Role, clean, file_name, finder, is_uuid, lines,
-    prompt, short_model, text_of, timestamp, walk,
+    Agent, Event, Format, Lines, Msg, Role, clean, file_name, finder, is_uuid, lines, prompt,
+    text_of, timestamp, walk,
 };
 use crate::env::Env;
 
@@ -23,11 +23,7 @@ impl Agent for Claude {
     }
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
-        let mut roots: Vec<PathBuf> = env
-            .var("CLAUDE_CONFIG_DIR")
-            .map(Path::to_owned)
-            .into_iter()
-            .collect();
+        let mut roots: Vec<PathBuf> = env.path_var("CLAUDE_CONFIG_DIR").into_iter().collect();
         roots.push(env.home.join(".claude"));
         roots.push(env.config_dir().join("claude"));
         roots
@@ -55,10 +51,6 @@ impl Agent for Claude {
         Format::Lines(self)
     }
 
-    fn model_label(&self, model: &str) -> String {
-        short_model(model)
-    }
-
     fn resume(&self, id: &str, _file: &Path) -> Vec<String> {
         vec!["claude".into(), "--resume".into(), id.into()]
     }
@@ -69,11 +61,16 @@ impl Lines for Claude {
         Some(file.file_stem()?.to_str()?.to_owned())
     }
 
-    fn header(&self, file: &Path, data: &[u8]) -> Header {
-        Header {
-            cwd: launch_folder(file, data),
-            ..Header::default()
+    fn resolve_cwd(&self, file: &Path, data: &[u8], cwd: &str) -> Option<String> {
+        if !cwd.is_empty()
+            && file
+                .parent()
+                .map(file_name)
+                .is_some_and(|dir| project_dir_matches(dir, cwd))
+        {
+            return None;
         }
+        launch_folder(file, data)
     }
 
     fn line(&self, line: &[u8]) -> Option<Event> {
@@ -84,7 +81,7 @@ impl Lines for Claude {
 finder!(USER, br#""type":"user""#);
 finder!(ASSISTANT, br#""type":"assistant""#);
 finder!(TEXT, br#""type":"text""#);
-finder!(TOOL_RESULT, br#""tool_use_id""#);
+finder!(TOOL_RESULT, br#""type":"tool_result""#);
 finder!(CUSTOM_TITLE, br#""type":"custom-title""#);
 finder!(AI_TITLE, br#""type":"ai-title""#);
 finder!(SUMMARY, br#""type":"summary""#);
@@ -134,7 +131,7 @@ fn line(b: &[u8]) -> Option<Event> {
     let has = |f: &Finder| f.find(b).is_some();
     let user = has(&USER);
     let assistant = has(&ASSISTANT);
-    if !user && !assistant && !(has(&CUSTOM_TITLE) || has(&AI_TITLE) || has(&SUMMARY)) {
+    if !(user || assistant || has(&CUSTOM_TITLE) || has(&AI_TITLE) || has(&SUMMARY)) {
         return None;
     }
     if user && !assistant && has(&TOOL_RESULT) && !has(&TEXT) || assistant && !user && !has(&TEXT) {
@@ -210,11 +207,11 @@ fn strip_blocks<'a>(text: &'a str, tag: &str) -> Cow<'a, str> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find(&open) {
-        out.push_str(&rest[..start]);
-        rest = match rest[start..].find(&close) {
-            Some(end) => &rest[start + end + close.len()..],
-            None => "",
+        let Some(end) = rest[start..].find(&close) else {
+            break;
         };
+        out.push_str(&rest[..start]);
+        rest = &rest[start + end + close.len()..];
     }
     out.push_str(rest);
     Cow::Owned(out)
@@ -237,9 +234,10 @@ fn string(raw: Option<&RawValue>) -> Option<String> {
 fn launch_folder(file: &Path, data: &[u8]) -> Option<String> {
     let dir = file.parent().map(file_name)?;
     lines(data).find_map(|line| {
-        let at = CWD.find(line)?;
-        let cwd = json_string_at(line, at + br#""cwd":"#.len())?;
-        project_dir_matches(dir, &cwd).then_some(cwd)
+        CWD.find_iter(line).find_map(|at| {
+            let cwd = json_string_at(line, at + br#""cwd":"#.len())?;
+            project_dir_matches(dir, &cwd).then_some(cwd)
+        })
     })
 }
 
@@ -308,6 +306,10 @@ mod tests {
             typed("<system-reminder>ctx</system-reminder>hello").as_deref(),
             Some("hello")
         );
+        assert_eq!(
+            typed("why does <system-reminder> appear in logs?").as_deref(),
+            Some("why does <system-reminder> appear in logs?")
+        );
         assert_eq!(typed("<system-reminder>only</system-reminder>"), None);
         assert_eq!(typed("[Request interrupted by user for tool use]"), None);
         assert_eq!(
@@ -345,6 +347,12 @@ mod tests {
         );
         let nested = r#"{"type":"user","message":{"content":[{"tool_use_id":"t1","type":"tool_result","content":[{"type":"text","text":"tool says hi"}]}]}}"#;
         assert_eq!(msg(nested), None);
+        let mentioned =
+            r#"{"type":"user","tool_use_id":"meta","message":{"content":"check tool_use_id"}}"#;
+        assert_eq!(
+            msg(mentioned),
+            Some((Role::User, "check tool_use_id".into()))
+        );
     }
 
     #[test]
@@ -429,6 +437,14 @@ mod tests {
         assert_eq!(
             launch_folder(path, br#"{"cwd":"/Users/a/q\"dir"}"#).as_deref(),
             Some("/Users/a/q\"dir")
+        );
+        let path =
+            Path::new("/h/projects/-Users-a-shop/7c6b5a49-3827-4165-8e0d-9f8a7b6c5d4e.jsonl");
+        let shadowed =
+            br#"{"message":{"content":[{"input":{"cwd":"/elsewhere"}}]},"cwd":"/Users/a/shop"}"#;
+        assert_eq!(
+            launch_folder(path, shadowed).as_deref(),
+            Some("/Users/a/shop")
         );
     }
 }

@@ -48,8 +48,9 @@ pub trait Agent: Sync {
 
     fn format(&self) -> Format<'_>;
 
-    /// Files that say more about chats than the chats' own files, like names given later. Read
-    /// with `summaries` whenever they change.
+    /// Files that say more about chats than the chats' own files, like names given later. Only
+    /// called for roots that have at least one store, and read with `summaries` whenever they
+    /// change.
     fn summary_files(&self, _root: &Path) -> Vec<PathBuf> {
         Vec::new()
     }
@@ -60,7 +61,7 @@ pub trait Agent: Sync {
     }
 
     fn model_label(&self, model: &str) -> String {
-        model.to_owned()
+        short_model(model)
     }
 
     /// Runs in the chat's folder. `file` is the chat's file, or the database it's in.
@@ -84,13 +85,19 @@ pub trait Lines: Sync {
     /// The chat's id, if its file name has it.
     fn session_id(&self, file: &Path) -> Option<String>;
 
-    /// Reads what the file says about the chat as a whole, like a header line. Sees each new
-    /// block of the file before its lines, starting with the file's start.
-    fn header(&self, _file: &Path, _data: &[u8]) -> Header {
+    /// Reads what the first line of a chat file says about the chat as a whole, like a header
+    /// line. Called once, at the start of the file.
+    fn start_header(&self, _file: &Path, _first_line: &[u8]) -> Header {
         Header::default()
     }
 
-    /// Lines are parsed in parallel, so this can't depend on other lines; see `header`.
+    /// Resolves the chat's folder when the first line doesn't settle it (e.g. Claude Code's
+    /// launch folder). Called per block with the folder known so far.
+    fn resolve_cwd(&self, _file: &Path, _data: &[u8], _cwd: &str) -> Option<String> {
+        None
+    }
+
+    /// Lines are parsed in parallel, so this can't depend on other lines; see `start_header`.
     fn line(&self, line: &[u8]) -> Option<Event>;
 
     /// Whether each message is logged more than once, so repeats should be dropped.
@@ -102,9 +109,9 @@ pub trait Lines: Sync {
 pub trait Database: Sync {
     /// Every chat in a database, with a version that changes whenever the chat does. `None` if
     /// the database can't be read now.
-    fn versions(&self, db: &Path) -> Option<Vec<(String, i64)>>;
+    fn versions(&self, conn: &Connection) -> Option<Vec<(String, i64)>>;
 
-    fn read(&self, db: &Path, id: &str) -> Option<Chat>;
+    fn read(&self, conn: &Connection, id: &str) -> Option<Chat>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +177,7 @@ pub struct Chat {
 #[derive(Debug, Default)]
 pub struct Summary {
     pub title: Option<String>,
+    pub auto_title: Option<String>,
     pub cwd: Option<String>,
     pub hidden: bool,
 }
@@ -286,17 +294,32 @@ pub fn prompt(text: &str) -> Option<String> {
 }
 
 fn wrapper_tag(t: &str) -> bool {
-    let Some(rest) = t.strip_prefix('<') else {
-        return false;
-    };
-    let Some(end) = rest.find(['>', ' ']) else {
-        return false;
-    };
-    let tag = &rest[..end];
-    tag.contains(['_', '-'])
-        && tag
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    let mut rest = t;
+    while let Some(after) = rest.strip_prefix('<') {
+        let Some(end) = after.find(['>', ' ']) else {
+            return false;
+        };
+        let tag = &after[..end];
+        let valid = !tag.starts_with(['_', '-'])
+            && tag.contains(['_', '-'])
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !valid {
+            return false;
+        }
+        let close = format!("</{tag}>");
+        match after[end..].find(&close) {
+            Some(i) => {
+                rest = after[end + i + close.len()..].trim_start();
+                if rest.is_empty() {
+                    return true;
+                }
+            }
+            None => return true,
+        }
+    }
+    false
 }
 
 pub fn truncate(s: &str, max: usize) -> &str {
@@ -314,11 +337,18 @@ pub fn truncate(s: &str, max: usize) -> &str {
 /// they are.
 pub fn short_model(model: &str) -> String {
     let model = model.split('[').next().unwrap_or(model);
-    let Some(rest) = model.strip_prefix("claude-") else {
+    let stripped = model
+        .strip_prefix("anthropic/")
+        .or_else(|| model.split_once(".anthropic.").map(|(_, r)| r))
+        .unwrap_or(model);
+    let Some(rest) = stripped.strip_prefix("claude-") else {
         return model.to_owned();
     };
     let (mut names, mut version) = (Vec::new(), Vec::new());
-    for part in rest.split(['-', '.']) {
+    for part in rest.split(['-', '.', '@']) {
+        if part.is_empty() {
+            continue;
+        }
         if !part.chars().all(|c| c.is_ascii_digit()) {
             names.push(part);
         } else if part.len() < 8 {
@@ -372,6 +402,14 @@ mod tests {
         );
         assert_eq!(prompt("<task-notification> <task-id>1</task-id>"), None);
         assert_eq!(
+            prompt("<environment_context>a</environment_context>\n<turn_aborted>b</turn_aborted>"),
+            None
+        );
+        assert_eq!(
+            prompt("<my-button>click</my-button>\nwhy isn't this rendering?").as_deref(),
+            Some("<my-button>click</my-button>\nwhy isn't this rendering?")
+        );
+        assert_eq!(
             prompt("<div>html is fine</div>").as_deref(),
             Some("<div>html is fine</div>")
         );
@@ -401,6 +439,12 @@ mod tests {
         assert_eq!(short_model("claude-3-5-sonnet-20241022"), "sonnet 3.5");
         assert_eq!(short_model("claude-sonnet-4.5"), "sonnet 4.5");
         assert_eq!(short_model("claude-opus-4-7[1m]"), "opus 4.7");
+        assert_eq!(short_model("claude-sonnet-4-5@20250929"), "sonnet 4.5");
+        assert_eq!(short_model("anthropic/claude-opus-5-5"), "opus 5.5");
+        assert_eq!(
+            short_model("us.anthropic.claude-sonnet-4-5-20250929"),
+            "sonnet 4.5"
+        );
         assert_eq!(short_model("gpt-6-astra"), "gpt-6-astra");
     }
 }

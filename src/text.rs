@@ -27,20 +27,97 @@ pub fn marked(text: &str, tokens: &[String]) -> Chars {
         .chars()
         .map(|c| (c, Look::default()))
         .collect();
-    mark(&mut chars, tokens);
+    let folded = fold_tokens(tokens);
+    mark_folded(&mut chars, &folded);
     chars
 }
 
-fn mark(chars: &mut Chars, tokens: &[String]) {
-    let lower: Vec<char> = chars
+/// Lowercases and folds common Latin diacritics so highlighting and excerpts match FTS5's
+/// `unicode61 remove_diacritics 2`.
+fn fold_char(c: char) -> char {
+    let c = c.to_lowercase().next().unwrap_or(c);
+    match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => c,
+    }
+}
+
+fn is_combining(c: char) -> bool {
+    ('\u{0300}'..='\u{036f}').contains(&c)
+}
+
+fn fold_tokens(tokens: &[String]) -> Vec<Vec<char>> {
+    tokens
         .iter()
-        .map(|(c, _)| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
-    for token in tokens {
-        let t: Vec<char> = token.chars().collect();
-        for i in 0..lower.len() {
-            if (i == 0 || !lower[i - 1].is_alphanumeric()) && lower[i..].starts_with(&t) {
-                chars[i..i + t.len()]
+        .map(|t| {
+            t.chars()
+                .filter(|&c| !is_combining(c))
+                .map(fold_char)
+                .collect::<Vec<_>>()
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn fold_chars(chars: impl Iterator<Item = char>) -> (Vec<char>, Vec<usize>) {
+    let mut folded = Vec::new();
+    let mut map = Vec::new();
+    for (i, c) in chars.enumerate() {
+        if !is_combining(c) {
+            folded.push(fold_char(c));
+            map.push(i);
+        }
+    }
+    (folded, map)
+}
+
+/// Index in `chars` of the first word-prefix match for any token.
+pub fn first_match(chars: &[char], tokens: &[String]) -> Option<usize> {
+    let tokens = fold_tokens(tokens);
+    if tokens.is_empty() {
+        return None;
+    }
+    let (folded, map) = fold_chars(chars.iter().copied());
+    (0..folded.len())
+        .find(|&i| {
+            (i == 0 || !folded[i - 1].is_alphanumeric())
+                && tokens.iter().any(|t| folded[i..].starts_with(t))
+        })
+        .map(|i| map[i])
+}
+
+fn mark_folded(chars: &mut Chars, tokens: &[Vec<char>]) {
+    if tokens.is_empty() {
+        return;
+    }
+    let (folded, map) = fold_chars(chars.iter().map(|(c, _)| *c));
+    for t in tokens {
+        for i in 0..folded.len() {
+            if (i == 0 || !folded[i - 1].is_alphanumeric()) && folded[i..].starts_with(t) {
+                let start = map[i];
+                let mut end = map[i + t.len() - 1] + 1;
+                while end < chars.len() && is_combining(chars[end].0) {
+                    end += 1;
+                }
+                chars[start..end]
                     .iter_mut()
                     .for_each(|(_, look)| look.matched = true);
             }
@@ -48,11 +125,15 @@ fn mark(chars: &mut Chars, tokens: &[String]) {
     }
 }
 
-pub fn markdown(text: &str, tokens: &[String], width: usize) -> Vec<Chars> {
+pub fn markdown(text: &str, tokens: &[String], width: usize, max_lines: usize) -> Vec<Chars> {
     let mut out = Vec::new();
+    if max_lines == 0 {
+        return out;
+    }
+    let tokens = fold_tokens(tokens);
     let mut in_code = false;
-    for line in text.lines() {
-        let line = &line.replace('\t', "    ");
+    for raw in text.lines() {
+        let line = sanitize_line(raw);
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
             in_code = !in_code;
@@ -79,7 +160,7 @@ pub fn markdown(text: &str, tokens: &[String], width: usize) -> Vec<Chars> {
             }
             (format!("{nesting}{marker}"), chars)
         };
-        mark(&mut chars, tokens);
+        mark_folded(&mut chars, &tokens);
         let indent = prefix.chars().count();
         for (i, part) in wrap(&chars, width.saturating_sub(indent).max(8))
             .into_iter()
@@ -93,6 +174,21 @@ pub fn markdown(text: &str, tokens: &[String], width: usize) -> Vec<Chars> {
             let mut line: Chars = lead.chars().map(|c| (c, Look::default())).collect();
             line.extend(part);
             out.push(line);
+            if out.len() >= max_lines {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\t' => out.push_str("    "),
+            c if c.is_control() => out.push('?'),
+            c => out.push(c),
         }
     }
     out
@@ -125,14 +221,18 @@ fn inline(text: &str) -> Chars {
     let mut look = Look::default();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        if let Some(after) = rest.strip_prefix("**") {
-            look.bold = !look.bold;
-            rest = after;
-        } else if c == '`' {
+        if c == '`' {
             look.code = !look.code;
             rest = &rest[1..];
-        } else if c == '['
+        } else if !look.code
+            && let Some(after) = rest.strip_prefix("**")
+        {
+            look.bold = !look.bold;
+            rest = after;
+        } else if !look.code
+            && c == '['
             && let Some(close) = rest.find("](")
+            && !rest[1..close].contains(['[', ']'])
             && let Some(end) = rest[close..].find(')')
         {
             out.extend(rest[1..close].chars().map(|c| (c, look)));
@@ -153,6 +253,23 @@ pub fn cut(chars: &[(char, Look)], width: usize) -> Chars {
     if self::width(chars) <= width {
         return chars.to_vec();
     }
+    truncate_with_ellipsis(chars, width)
+}
+
+pub fn continued(line: &[(char, Look)], width: usize) -> Chars {
+    if width == 0 {
+        return Chars::new();
+    }
+    if line.last().is_some_and(|(c, _)| *c == '…') && self::width(line) <= width {
+        return line.to_vec();
+    }
+    truncate_with_ellipsis(line, width)
+}
+
+fn truncate_with_ellipsis(chars: &[(char, Look)], width: usize) -> Chars {
+    if width == 0 {
+        return Chars::new();
+    }
     let mut out = Chars::new();
     let mut w = 0;
     for &(c, look) in chars {
@@ -163,20 +280,7 @@ pub fn cut(chars: &[(char, Look)], width: usize) -> Chars {
         out.push((c, look));
         w += cw;
     }
-    if width > 0 {
-        out.push(ELLIPSIS);
-    }
-    out
-}
-
-pub fn continued(line: &[(char, Look)], width: usize) -> Chars {
-    if line.last().is_some_and(|(c, _)| *c == '…') {
-        return line.to_vec();
-    }
-    let mut out = cut(line, self::width(line).min(width.saturating_sub(1)));
-    if out.last().is_none_or(|(c, _)| *c != '…') {
-        out.push(ELLIPSIS);
-    }
+    out.push(ELLIPSIS);
     out
 }
 
@@ -260,7 +364,7 @@ mod tests {
     }
 
     fn lines(text: &str, width: usize) -> Vec<String> {
-        markdown(text, &[], width)
+        markdown(text, &[], width, usize::MAX)
             .iter()
             .map(|l| plain(l))
             .collect()
@@ -276,6 +380,14 @@ mod tests {
             .collect();
         assert_eq!(hit, "Stri");
         assert_eq!(plain(&marked("  two\n lines ", &[])), "two lines");
+
+        let accented = marked("Visit café and cafe\u{0301}", &["cafe".into()]);
+        let hit: String = accented
+            .iter()
+            .filter(|(_, l)| l.matched)
+            .map(|(c, _)| c)
+            .collect();
+        assert_eq!(hit, "cafécafe\u{0301}");
     }
 
     #[test]
@@ -285,6 +397,10 @@ mod tests {
         assert_eq!(cut_str("日本語テキスト", 7), "日本語…");
         assert_eq!(plain(&continued(&marked("done", &[]), 10)), "done…");
         assert_eq!(plain(&continued(&marked("already…", &[]), 10)), "already…");
+        assert_eq!(
+            plain(&continued(&marked("0123456789", &[]), 10)),
+            "012345678…"
+        );
     }
 
     #[test]
@@ -337,5 +453,21 @@ mod tests {
             .collect();
         assert_eq!((bold.as_str(), code.as_str()), ("Done.", "cargo test"));
         assert_eq!(plain(&inline("a [b] c * d")), "a [b] c * d");
+        assert_eq!(
+            plain(&inline("arr[0] = f(); see [link](https://example.com)")),
+            "arr[0] = f(); see link"
+        );
+        let in_code = inline("run `a ** b ** c` and `[x](y)`");
+        assert!(in_code.iter().all(|(_, l)| !l.bold));
+        assert_eq!(plain(&in_code), "run a ** b ** c and [x](y)");
+    }
+
+    #[test]
+    fn markdown_sanitizes_control_chars_and_stops_at_max_lines() {
+        let lines: Vec<String> = markdown("a\x1b[31mred\x07\nb\nc\nd", &[], 30, 2)
+            .iter()
+            .map(|l| plain(l))
+            .collect();
+        assert_eq!(lines, ["a?[31mred?", "b"]);
     }
 }

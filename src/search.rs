@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::agents::{self, Agent, Role};
 use crate::index::{row_role, row_session, session_rows};
+use crate::text;
 
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -49,6 +50,8 @@ impl Excerpt {
 pub struct Query {
     pub terms: Vec<String>,
     pub tokens: Vec<String>,
+    /// Non-empty input that produced no searchable tokens (e.g. pure punctuation).
+    pub unmatched: bool,
 }
 
 pub fn load(conn: &Connection) -> Result<Vec<Session>> {
@@ -128,6 +131,7 @@ pub fn query(conn: &Connection, text: &str) -> Result<Query> {
             }
         }
     }
+    q.unmatched = !text.trim().is_empty() && q.terms.is_empty();
     Ok(q)
 }
 
@@ -191,7 +195,12 @@ struct Acc {
 
 impl Acc {
     fn offer(&mut self, score: f64, row: i64) {
-        if self.top.iter().any(|&(_, r)| r == row) {
+        if let Some(existing) = self.top.iter_mut().find(|(_, r)| *r == row) {
+            existing.0 += score;
+            return;
+        }
+        // Don't pad top matches with unscored common-word rows when a scored match exists.
+        if score == 0.0 && self.top.iter().any(|&(s, _)| s > 0.0) {
             return;
         }
         if self.top.len() < MATCHES {
@@ -200,6 +209,18 @@ impl Acc {
             && score > worst.0
         {
             *worst = (score, row);
+        }
+    }
+
+    fn record(&mut self, word: usize, score: f64, role: Option<Role>, rowid: i64) {
+        if self.matched == word {
+            self.matched = word + 1;
+            self.current = score;
+        } else {
+            self.current = self.current.max(score);
+        }
+        if role.is_some() {
+            self.offer(score, rowid);
         }
     }
 }
@@ -211,8 +232,11 @@ pub fn search(
     here: &Path,
     now: i64,
 ) -> Result<Vec<Hit>> {
-    let here = normalize(&here.to_string_lossy());
-    let near = |s: &Session| Path::new(&normalize(&s.cwd)).starts_with(&here);
+    if query.unmatched {
+        return Ok(Vec::new());
+    }
+    let here_str = here.to_string_lossy();
+    let near = |s: &Session| is_under(&s.cwd, &here_str);
     let terms = &query.terms;
     if terms.is_empty() {
         let mut hits: Vec<Hit> = (0..sessions.len())
@@ -225,50 +249,64 @@ pub fn search(
         return Ok(hits);
     }
 
+    let mut matching = conn.prepare_cached("SELECT rowid FROM fts WHERE fts MATCH ?1")?;
+    let mut ranked = conn.prepare_cached("SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ?1")?;
+    // Fetch posting lists first so we evaluate rarest terms first and short-circuit on empty.
+    let mut postings: Vec<(usize, Vec<i64>)> = terms
+        .iter()
+        .enumerate()
+        .map(|(i, term)| {
+            let rows = matching
+                .query_map([term], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            Ok((i, rows))
+        })
+        .collect::<rusqlite::Result<_>>()?;
+    postings.sort_by_key(|(_, rows)| rows.len());
+    if postings.first().is_some_and(|(_, rows)| rows.is_empty()) {
+        return Ok(Vec::new());
+    }
+
     let pos: HashMap<i64, usize> = sessions
         .iter()
         .enumerate()
         .map(|(i, s)| (s.id, i))
         .collect();
     let mut acc: HashMap<usize, Acc> = HashMap::new();
-    let mut matching = conn.prepare_cached("SELECT rowid FROM fts WHERE fts MATCH ?1")?;
-    let mut ranked = conn.prepare_cached("SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ?1")?;
-    for (word, term) in terms.iter().enumerate() {
-        let rows: Vec<i64> = matching
-            .query_map([term], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let rows: Vec<(i64, f64)> = if rows.len() > SCORED_ROWS {
-            rows.into_iter().map(|row| (row, 0.0)).collect()
-        } else {
-            ranked
-                .query_map([term], |r| Ok((r.get(0)?, -r.get::<_, f64>(1)?)))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        for (rowid, rank) in rows {
+    for (word, (term_idx, rows)) in postings.into_iter().enumerate() {
+        let mut apply = |rowid: i64, rank: f64| {
             let Some(&idx) = pos.get(&row_session(rowid)) else {
-                continue;
+                return;
             };
             let role = row_role(rowid);
             let score = rank * weight(role);
             let a = if word == 0 {
                 acc.entry(idx).or_default()
             } else {
-                match acc.get_mut(&idx) {
-                    Some(a) => a,
-                    None => continue,
-                }
+                let Some(a) = acc.get_mut(&idx) else {
+                    return;
+                };
+                a
             };
-            if a.matched == word {
-                a.matched = word + 1;
-                a.current = score;
-            } else {
-                a.current = a.current.max(score);
+            a.record(word, score, role, rowid);
+        };
+        if rows.len() > SCORED_ROWS {
+            for rowid in rows {
+                apply(rowid, 0.0);
             }
-            if role.is_some() {
-                a.offer(score, rowid);
+        } else {
+            drop(rows);
+            for row in ranked.query_map([&terms[term_idx]], |r| {
+                Ok((r.get::<_, i64>(0)?, -r.get::<_, f64>(1)?))
+            })? {
+                let (rowid, rank) = row?;
+                apply(rowid, rank);
             }
         }
         acc.retain(|_, a| a.matched == word + 1);
+        if acc.is_empty() {
+            return Ok(Vec::new());
+        }
         for a in acc.values_mut() {
             a.total += a.current;
         }
@@ -333,22 +371,7 @@ fn text(conn: &Connection, row: i64) -> Result<Option<String>> {
 
 fn excerpt(text: &str, tokens: &[String], len: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = chars
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
-    let at = (0..lower.len())
-        .find(|&i| {
-            (i == 0 || !lower[i - 1].is_alphanumeric())
-                && tokens.iter().any(|t| {
-                    lower[i..]
-                        .iter()
-                        .copied()
-                        .take(t.chars().count())
-                        .eq(t.chars())
-                })
-        })
-        .unwrap_or(0);
+    let at = text::first_match(&chars, tokens).unwrap_or(0);
     let mut start = at.saturating_sub((len / 3).min(40));
     if start > 0 {
         start = (start..at)
@@ -416,11 +439,29 @@ pub fn transcript(conn: &Connection, session: i64) -> Result<Vec<Excerpt>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn normalize(path: &str) -> String {
-    if cfg!(target_os = "macos") {
-        path.to_lowercase()
-    } else {
-        path.to_owned()
+fn is_under(path: &str, base: &str) -> bool {
+    if base.is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut a = Path::new(path).components();
+        for b in Path::new(base).components() {
+            let Some(c) = a.next() else {
+                return false;
+            };
+            if !c.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+                && c.as_os_str().to_string_lossy().to_lowercase()
+                    != b.as_os_str().to_string_lossy().to_lowercase()
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Path::new(path).starts_with(base)
     }
 }
 
@@ -445,6 +486,27 @@ mod tests {
             "Needle first"
         );
         assert_eq!(excerpt("no match here", &["zzz".into()], 5), "no ma…");
+
+        let accented = format!("{} café au lait", "filler words ".repeat(20));
+        let e = excerpt(&accented, &["cafe".into()], 30);
+        assert!(e.contains("café"), "{e}");
+    }
+
+    #[test]
+    fn acc_accumulates_duplicate_rows_and_prefers_scored_matches() {
+        let mut acc = Acc::default();
+        acc.offer(0.0, 1);
+        acc.offer(0.0, 2);
+        acc.offer(0.0, 3);
+        acc.offer(10.0, 1);
+        acc.offer(5.0, 4);
+        assert!(acc.top.iter().any(|&(s, r)| r == 1 && s == 10.0));
+        assert!(acc.top.iter().any(|&(s, r)| r == 4 && s == 5.0));
+
+        let mut acc = Acc::default();
+        acc.offer(8.0, 10);
+        acc.offer(0.0, 20);
+        assert_eq!(acc.top, [(8.0, 10)]);
     }
 
     #[test]

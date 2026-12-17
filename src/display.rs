@@ -70,12 +70,15 @@ pub fn datetime(ts: i64, tz: &TimeZone) -> String {
     })
 }
 
+pub fn strip_home<'a>(path: &'a str, home: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(home)?;
+    (!home.is_empty() && (rest.is_empty() || rest.starts_with('/'))).then_some(rest)
+}
+
 pub fn tilde(path: &str, home: &str) -> String {
-    match path.strip_prefix(home) {
-        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
-            format!("~{rest}")
-        }
-        _ => path.to_owned(),
+    match strip_home(path, home) {
+        Some(rest) => format!("~{rest}"),
+        None => path.to_owned(),
     }
 }
 

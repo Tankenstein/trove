@@ -900,3 +900,37 @@ fn fish_hook_leaves_the_shell_in_the_folder() {
     term.expect(&format!("after: {zoo}"));
     assert_eq!(term.wait(), 0);
 }
+
+#[test]
+fn picker_preview_sanitizes_control_characters_and_ctrl_w_handles_unicode() {
+    let home = Home::new();
+    fake_agents(&home);
+    let dir = home.project("esc\x1b]0;dir\x07");
+    home.claude(
+        ".claude",
+        &dir,
+        &id(1),
+        &[
+            claude::user("alpha prompt", &dir),
+            claude::assistant("reply with \x1b]0;pwned\x07 inside", &dir),
+        ],
+    );
+    let mut term = Term::spawn(trove(&home, &[]));
+    term.expect("reply with");
+    let raw = term.output.lock().unwrap().clone();
+    assert!(
+        !raw.windows(8)
+            .any(|w| w == b"\x1b]0;pwned" || w == b"\x1b]0;dir\x07"),
+        "raw OSC escape leaked into TUI output"
+    );
+    assert!(
+        !raw.contains(&0x07),
+        "raw BEL control character leaked into TUI output"
+    );
+    // Paste non-breaking space and hit Ctrl-W: must not panic on UTF-8 boundary.
+    term.paste("alpha\u{00a0}prompt");
+    term.expect_query("alpha");
+    term.send("\x17");
+    term.send(ESC);
+    assert_eq!(term.wait(), 0);
+}

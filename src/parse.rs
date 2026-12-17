@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -16,7 +17,7 @@ pub struct State {
     pub next_msg: u32,
     pub cwd: String,
     pub hidden: bool,
-    pub recent: Vec<u64>,
+    pub recent: VecDeque<u64>,
     /// A hash of the end of what was read, to tell next time that the file only grew.
     pub tail: u64,
 }
@@ -38,25 +39,36 @@ pub fn parse(
     format: &dyn Lines,
     file: &Path,
     data: &[u8],
+    offset: u64,
+    eof: bool,
     state: &mut State,
     out: &mut Parsed,
 ) -> usize {
-    let end = complete_len(data);
+    let end = complete_len(data, eof);
     let body = &data[..end];
-    let header = format.header(file, body);
-    if out.sid.is_none() {
-        out.sid = format.session_id(file).or(header.id);
+    if offset == 0
+        && let Some(first) = lines(body).next()
+    {
+        let header = format.start_header(file, first);
+        if out.sid.is_none() {
+            out.sid = format.session_id(file).or(header.id);
+        }
+        if let Some(cwd) = header.cwd {
+            state.cwd = cwd;
+        }
+        state.hidden |= header.hidden;
+        out.started = out.started.or(header.started);
+        out.model = non_empty(header.model).or(out.model.take());
+        out.title = non_empty(header.title).or(out.title.take());
+        out.auto_title = non_empty(header.auto_title).or(out.auto_title.take());
+    } else if out.sid.is_none() {
+        out.sid = format.session_id(file);
     }
-    if let Some(cwd) = header.cwd {
-        state.cwd = cwd;
-    }
-    state.hidden |= header.hidden;
-    out.started = out.started.or(header.started);
-    out.model = header.model.or(out.model.take());
-    out.title = header.title.or(out.title.take());
-    out.auto_title = header.auto_title.or(out.auto_title.take());
     if state.hidden {
         return end;
+    }
+    if let Some(cwd) = format.resolve_cwd(file, body, &state.cwd) {
+        state.cwd = cwd;
     }
 
     let events: Vec<Event> = if body.len() > CHUNK {
@@ -84,9 +96,9 @@ pub fn parse(
                         continue;
                     }
                     if state.recent.len() == RECENT {
-                        state.recent.remove(0);
+                        state.recent.pop_front();
                     }
-                    state.recent.push(h);
+                    state.recent.push_back(h);
                 }
                 if state.cwd.is_empty()
                     && let Some(folder) = folder
@@ -94,17 +106,33 @@ pub fn parse(
                     state.cwd = folder;
                 }
                 out.started = out.started.or(at);
-                if model.is_some() {
-                    out.model = model;
+                if let Some(model) = non_empty(model) {
+                    out.model = Some(model);
                 }
                 record(out, state, role, text);
             }
-            Event::Title(t) => out.title = Some(t),
-            Event::AutoTitle(t) => out.auto_title = Some(t),
-            Event::Model(m) => out.model = Some(m),
+            Event::Title(t) => {
+                if let Some(t) = clean(&t) {
+                    out.title = Some(t);
+                }
+            }
+            Event::AutoTitle(t) => {
+                if let Some(t) = clean(&t) {
+                    out.auto_title = Some(t);
+                }
+            }
+            Event::Model(m) => {
+                if let Some(m) = clean(&m) {
+                    out.model = Some(m);
+                }
+            }
         }
     }
     end
+}
+
+fn non_empty(s: Option<String>) -> Option<String> {
+    s.as_deref().and_then(clean)
 }
 
 fn scan(format: &dyn Lines, body: &[u8]) -> Vec<Event> {
@@ -133,8 +161,8 @@ pub fn whole(id: &str, chat: Chat) -> (Parsed, State) {
     };
     let mut out = Parsed {
         sid: Some(id.to_owned()),
-        title: chat.title,
-        model: chat.model,
+        title: non_empty(chat.title),
+        model: non_empty(chat.model),
         started: chat.started,
         ..Parsed::default()
     };
@@ -153,16 +181,19 @@ pub fn whole(id: &str, chat: Chat) -> (Parsed, State) {
     (out, state)
 }
 
-/// A final line without a newline counts only if it's valid JSON; otherwise it's still being
-/// written.
-fn complete_len(data: &[u8]) -> usize {
+/// A final line without a newline counts only at EOF and when it's valid JSON; otherwise it's
+/// still being written or continues in the next block.
+fn complete_len(data: &[u8], eof: bool) -> usize {
     let start = match memchr::memrchr(b'\n', data) {
         Some(i) if i + 1 == data.len() => return data.len(),
         Some(i) => i + 1,
         None => 0,
     };
+    if !eof {
+        return start;
+    }
     let tail = &data[start..];
-    let whole = !tail.iter().all(u8::is_ascii_whitespace)
+    let whole = tail.trim_ascii_end().ends_with(b"}")
         && serde_json::from_slice::<serde::de::IgnoredAny>(tail).is_ok();
     if whole { data.len() } else { start }
 }
@@ -214,11 +245,12 @@ mod tests {
 
     #[test]
     fn incomplete_last_line_is_left_for_later() {
-        assert_eq!(complete_len(b"{\"a\":1}\n{\"b\":"), 8);
-        assert_eq!(complete_len(b"{\"a\":1}\n{\"b\":2}"), 15);
-        assert_eq!(complete_len(b"{\"a\":1}\n"), 8);
-        assert_eq!(complete_len(b""), 0);
-        assert_eq!(complete_len(b"{\"a\""), 0);
+        assert_eq!(complete_len(b"{\"a\":1}\n{\"b\":", true), 8);
+        assert_eq!(complete_len(b"{\"a\":1}\n{\"b\":2}", true), 15);
+        assert_eq!(complete_len(b"{\"a\":1}\n{\"b\":2}", false), 8);
+        assert_eq!(complete_len(b"{\"a\":1}\n", true), 8);
+        assert_eq!(complete_len(b"", true), 0);
+        assert_eq!(complete_len(b"{\"a\"", true), 0);
     }
 
     #[test]

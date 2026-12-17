@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -105,7 +106,11 @@ fn load(env: &Env, db: &Path) -> Result<(Connection, Vec<Session>)> {
 fn conversation(s: &Session, transcript: &[Excerpt], tz: &TimeZone) -> String {
     let agent = match s.model.as_str() {
         "" => s.agent.name().to_owned(),
-        model => format!("{} ({})", s.agent.name(), s.agent.model_label(model)),
+        model => format!(
+            "{} ({})",
+            s.agent.name(),
+            printable(&s.agent.model_label(model))
+        ),
     };
     let about = [
         ("agent", agent),
@@ -117,14 +122,14 @@ fn conversation(s: &Session, transcript: &[Excerpt], tz: &TimeZone) -> String {
     ];
     let mut out = format!("# {}\n\n", one_line(&s.title));
     for (key, value) in about.iter().filter(|(_, v)| !v.is_empty()) {
-        out.push_str(&format!("{key}: {value}\n"));
+        let _ = writeln!(out, "{key}: {value}");
     }
     for m in transcript {
         let who = match m.role {
             Role::User => "you",
             Role::Assistant => s.agent.name(),
         };
-        out.push_str(&format!("\n## {who}\n\n{}\n", printable_text(&m.text)));
+        let _ = write!(out, "\n## {who}\n\n{}\n", printable_text(&m.text));
     }
     out
 }

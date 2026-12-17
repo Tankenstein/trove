@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Agent, Event, Format, Header, Lines, Msg, Role, clean, file_name, finder, lines, prompt,
-    short_model, text_of, timestamp, walk,
+    Agent, Event, Format, Header, Lines, Msg, Role, Summary, clean, file_name, finder, prompt,
+    text_of, timestamp,
 };
 use crate::env::Env;
 
@@ -28,11 +28,7 @@ impl Agent for Copilot {
     }
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
-        let mut roots: Vec<PathBuf> = env
-            .var("COPILOT_HOME")
-            .map(Path::to_owned)
-            .into_iter()
-            .collect();
+        let mut roots: Vec<PathBuf> = env.path_var("COPILOT_HOME").into_iter().collect();
         roots.push(env.home.join(".copilot"));
         roots
     }
@@ -47,19 +43,44 @@ impl Agent for Copilot {
     }
 
     fn chats(&self, store: &Path, found: &mut dyn FnMut(PathBuf)) {
-        walk(store, 1, &mut |path| {
-            if file_name(&path) == "events.jsonl" && path.parent().is_some_and(|p| p != store) {
-                found(path);
-            }
-        });
+        let Ok(entries) = fs::read_dir(store) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            found(entry.path().join("events.jsonl"));
+        }
     }
 
     fn format(&self) -> Format<'_> {
         Format::Lines(self)
     }
 
-    fn model_label(&self, model: &str) -> String {
-        short_model(model)
+    /// `workspace.yaml` holds each chat's title, summary, and current folder, and can change
+    /// without `events.jsonl` growing.
+    fn summary_files(&self, root: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(root.join("session-state")) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|e| e.path().join("workspace.yaml"))
+            .filter(|p| p.is_file())
+            .collect()
+    }
+
+    fn summaries(&self, file: &Path) -> Option<Vec<(String, Summary)>> {
+        let id = file_name(file.parent()?);
+        if id.is_empty() {
+            return Some(Vec::new());
+        }
+        let yaml = fs::read_to_string(file).ok()?;
+        let summary = Summary {
+            title: yaml_value(&yaml, "name"),
+            auto_title: yaml_value(&yaml, "summary"),
+            cwd: yaml_value(&yaml, "cwd"),
+            hidden: false,
+        };
+        Some(vec![(id.to_owned(), summary)])
     }
 
     fn resume(&self, id: &str, _file: &Path) -> Vec<String> {
@@ -72,18 +93,9 @@ impl Lines for Copilot {
         Some(file_name(file.parent()?).to_owned()).filter(|id| !id.is_empty())
     }
 
-    /// The first event starts the session, with its folder and model. `workspace.yaml` has the
-    /// title, and the folder as it is now, which is where Copilot resumes.
-    fn header(&self, file: &Path, data: &[u8]) -> Header {
-        let mut header = lines(data).next().and_then(start).unwrap_or_default();
-        if let Some(dir) = file.parent()
-            && let Ok(yaml) = fs::read_to_string(dir.join("workspace.yaml"))
-        {
-            header.title = yaml_value(&yaml, "name");
-            header.auto_title = yaml_value(&yaml, "summary");
-            header.cwd = yaml_value(&yaml, "cwd").or(header.cwd);
-        }
-        header
+    /// The first event starts the session, with its initial folder and model.
+    fn start_header(&self, _file: &Path, first_line: &[u8]) -> Header {
+        start(first_line).unwrap_or_default()
     }
 
     fn line(&self, b: &[u8]) -> Option<Event> {
@@ -151,7 +163,7 @@ fn yaml_value(yaml: &str, key: &str) -> Option<String> {
         serde_json::from_str(value).ok()?
     } else if let Some(quoted) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
         quoted.replace("''", "'")
-    } else if value.starts_with(['|', '>']) {
+    } else if value.starts_with(['|', '>']) || matches!(value, "null" | "Null" | "NULL" | "~") {
         return None;
     } else {
         value.to_owned()
@@ -264,32 +276,40 @@ mod tests {
 
     #[test]
     fn yaml_values() {
-        let yaml = "name: \"Fix \\\"login\\\"\"\nsummary: 'it''s done'\ncwd: /a/b\nnotes: |\n  x\n";
+        let yaml = "name: \"Fix \\\"login\\\"\"\nsummary: 'it''s done'\ncwd: /a/b\nnotes: |\n  x\nempty: null\ntilde: ~\n";
         assert_eq!(yaml_value(yaml, "name").as_deref(), Some("Fix \"login\""));
         assert_eq!(yaml_value(yaml, "summary").as_deref(), Some("it's done"));
         assert_eq!(yaml_value(yaml, "cwd").as_deref(), Some("/a/b"));
         assert_eq!(yaml_value(yaml, "notes"), None);
+        assert_eq!(yaml_value(yaml, "empty"), None);
+        assert_eq!(yaml_value(yaml, "tilde"), None);
         assert_eq!(yaml_value(yaml, "missing"), None);
     }
 
     #[test]
     fn session_start_and_title() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("events.jsonl");
+        let session = dir.path().join("3f2a");
+        fs::create_dir_all(&session).unwrap();
+        let path = session.join("events.jsonl");
+        let yaml = session.join("workspace.yaml");
         fs::write(
-            dir.path().join("workspace.yaml"),
+            &yaml,
             "id: 3f2a\nname: \"Login fix\"\nsummary: Fixes the login form\ncwd: /home/a/app/web\n",
         )
         .unwrap();
         let start = br#"{"type":"session.start","id":"a","parentId":null,"timestamp":"2026-01-02T03:04:05Z","data":{"sessionId":"3f2a","selectedModel":"gpt-5.4","context":{"cwd":"/home/a/app"}}}"#;
-        let h = Copilot.header(&path, start);
-        assert_eq!(h.cwd.as_deref(), Some("/home/a/app/web"));
+        let h = Copilot.start_header(&path, start);
+        assert_eq!(h.cwd.as_deref(), Some("/home/a/app"));
         assert_eq!(h.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(h.started, Some(1_767_323_045));
-        assert_eq!(h.title.as_deref(), Some("Login fix"));
-        assert_eq!(h.auto_title.as_deref(), Some("Fixes the login form"));
         let later = br#"{"type":"user.message","data":{"content":"more"}}"#;
-        assert_eq!(Copilot.header(&path, later).started, None);
+        assert_eq!(Copilot.start_header(&path, later).started, None);
+        let [(id, s)] = Copilot.summaries(&yaml).unwrap().try_into().unwrap();
+        assert_eq!(id, "3f2a");
+        assert_eq!(s.title.as_deref(), Some("Login fix"));
+        assert_eq!(s.auto_title.as_deref(), Some("Fixes the login form"));
+        assert_eq!(s.cwd.as_deref(), Some("/home/a/app/web"));
         assert_eq!(Copilot.resume("3f2a", &path), ["copilot", "--resume=3f2a"]);
     }
 }

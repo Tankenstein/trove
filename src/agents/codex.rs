@@ -23,11 +23,7 @@ impl Agent for Codex {
     }
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
-        let mut roots: Vec<PathBuf> = env
-            .var("CODEX_HOME")
-            .map(Path::to_owned)
-            .into_iter()
-            .collect();
+        let mut roots: Vec<PathBuf> = env.path_var("CODEX_HOME").into_iter().collect();
         roots.push(env.home.join(".codex"));
         roots
     }
@@ -55,7 +51,7 @@ impl Agent for Codex {
 
     fn summary_files(&self, root: &Path) -> Vec<PathBuf> {
         let index = root.join("session_index.jsonl");
-        if index.is_file() && !self.stores(root).is_empty() {
+        if index.is_file() {
             vec![index]
         } else {
             Vec::new()
@@ -86,8 +82,8 @@ impl Lines for Codex {
         is_uuid(id).then(|| id.to_owned())
     }
 
-    fn header(&self, _file: &Path, data: &[u8]) -> Header {
-        lines(data).next().and_then(header).unwrap_or_default()
+    fn start_header(&self, _file: &Path, first_line: &[u8]) -> Header {
+        header(first_line).unwrap_or_default()
     }
 
     fn line(&self, line: &[u8]) -> Option<Event> {
@@ -113,7 +109,7 @@ fn thread_names(data: &[u8]) -> impl Iterator<Item = (String, String)> + '_ {
 
 /// Codex writes the `type` fields first, so the head is enough to classify a line, and huge
 /// lines are skipped unread.
-const HEAD: usize = 1024;
+const HEAD: usize = 2048;
 
 finder!(SESSION_META, br#""type":"session_meta""#);
 finder!(EVENT_MSG, br#""type":"event_msg""#);
@@ -123,13 +119,14 @@ finder!(USER_MESSAGE, br#""type":"user_message""#);
 finder!(AGENT_MESSAGE, br#""type":"agent_message""#);
 finder!(ITEM_COMPLETED, br#""type":"item_completed""#);
 finder!(MESSAGE, br#""type":"message""#);
-finder!(USER_ITEM, br#""item":{"type":"UserMessage""#);
-finder!(AGENT_ITEM, br#""item":{"type":"AgentMessage""#);
+finder!(USER_ITEM, br#""type":"UserMessage""#);
+finder!(AGENT_ITEM, br#""type":"AgentMessage""#);
 finder!(ROLE_USER, br#""role":"user""#);
 finder!(ROLE_ASSISTANT, br#""role":"assistant""#);
 
 #[derive(Deserialize)]
 struct MetaLine {
+    timestamp: Option<String>,
     payload: MetaPayload,
 }
 
@@ -157,6 +154,8 @@ struct Turn {
 #[derive(Deserialize)]
 struct EventLine<'a> {
     #[serde(borrow)]
+    timestamp: Option<Cow<'a, str>>,
+    #[serde(borrow)]
     payload: EventPayload<'a>,
 }
 
@@ -170,6 +169,8 @@ struct EventPayload<'a> {
 
 #[derive(Deserialize)]
 struct ResponseLine<'a> {
+    #[serde(borrow)]
+    timestamp: Option<Cow<'a, str>>,
     #[serde(borrow)]
     payload: Parts<'a>,
 }
@@ -221,7 +222,10 @@ fn line(b: &[u8]) -> Option<Event> {
 
 fn header(b: &[u8]) -> Option<Header> {
     SESSION_META.find(&b[..b.len().min(HEAD)])?;
-    let MetaLine { payload: p } = serde_json::from_slice(b).ok()?;
+    let MetaLine {
+        timestamp: line_ts,
+        payload: p,
+    } = serde_json::from_slice(b).ok()?;
     let hidden = p
         .source
         .as_ref()
@@ -230,10 +234,15 @@ fn header(b: &[u8]) -> Option<Header> {
             p.thread_source.as_deref(),
             Some("subagent" | "guardian_review")
         );
+    let started = p
+        .timestamp
+        .as_deref()
+        .or(line_ts.as_deref())
+        .and_then(timestamp);
     Some(Header {
         id: Some(p.id).filter(|id| !id.is_empty()),
         cwd: Some(p.cwd).filter(|cwd| !cwd.is_empty()),
-        started: p.timestamp.as_deref().and_then(timestamp),
+        started,
         hidden,
         ..Header::default()
     })
@@ -241,17 +250,17 @@ fn header(b: &[u8]) -> Option<Header> {
 
 fn event(b: &[u8], role: Role) -> Option<Event> {
     let l: EventLine = serde_json::from_slice(b).ok()?;
-    message(role, &l.payload.message?)
+    message(role, &l.payload.message?, l.timestamp.as_deref())
 }
 
 fn item(b: &[u8], role: Role) -> Option<Event> {
     let l: EventLine = serde_json::from_slice(b).ok()?;
-    message(role, &join(&l.payload.item?))
+    message(role, &join(&l.payload.item?), l.timestamp.as_deref())
 }
 
 fn response(b: &[u8], role: Role) -> Option<Event> {
     let l: ResponseLine = serde_json::from_slice(b).ok()?;
-    message(role, &join(&l.payload))
+    message(role, &join(&l.payload), l.timestamp.as_deref())
 }
 
 fn join(parts: &Parts) -> String {
@@ -263,7 +272,7 @@ fn join(parts: &Parts) -> String {
     texts.join("\n")
 }
 
-fn message(role: Role, text: &str) -> Option<Event> {
+fn message(role: Role, text: &str, at: Option<&str>) -> Option<Event> {
     let text = match role {
         // Codex sends the project's AGENTS.md as a prompt.
         Role::User
@@ -276,7 +285,10 @@ fn message(role: Role, text: &str) -> Option<Event> {
         Role::User => prompt(text)?,
         Role::Assistant => clean(text)?,
     };
-    Some(Event::Msg(Msg::new(role, text)))
+    Some(Event::Msg(Msg {
+        at: at.and_then(timestamp),
+        ..Msg::new(role, text)
+    }))
 }
 
 #[cfg(test)]
@@ -315,6 +327,11 @@ mod tests {
                 r#"{"timestamp":"t","ordinal":9,"type":"event_msg","payload":{"type":"item_completed","thread_id":"x","turn_id":"y","item":{"type":"UserMessage","id":"i","content":[{"type":"text","text":"new style","text_elements":[]}]}}}"#,
                 Role::User,
                 "new style",
+            ),
+            (
+                r#"{"timestamp":"t","type":"event_msg","payload":{"type":"item_completed","item":{"id":"i","type":"UserMessage","content":[{"type":"text","text":"reordered keys"}]}}}"#,
+                Role::User,
+                "reordered keys",
             ),
             (
                 r#"{"timestamp":"t","ordinal":10,"type":"event_msg","payload":{"type":"item_completed","thread_id":"x","turn_id":"y","item":{"type":"AgentMessage","id":"i","content":[{"type":"Text","text":"reply"}]}}}"#,
@@ -356,11 +373,16 @@ mod tests {
 
     #[test]
     fn session_header() {
-        let visible = r#"{"timestamp":"t","type":"session_meta","payload":{"id":"abc","cwd":"/Users/a/shop","originator":"codex_cli_rs","source":"cli","base_instructions":{"text":"long"}}}"#;
+        let visible = r#"{"timestamp":"2026-01-02T03:04:05Z","type":"session_meta","payload":{"id":"abc","cwd":"/Users/a/shop","originator":"codex_cli_rs","source":"cli","base_instructions":{"text":"long"}}}"#;
         let h = header(visible.as_bytes()).unwrap();
         assert_eq!(
-            (h.id.as_deref(), h.cwd.as_deref(), h.hidden),
-            (Some("abc"), Some("/Users/a/shop"), false)
+            (h.id.as_deref(), h.cwd.as_deref(), h.hidden, h.started),
+            (
+                Some("abc"),
+                Some("/Users/a/shop"),
+                false,
+                Some(1_767_323_045)
+            )
         );
         assert!(
             super::line(visible.as_bytes()).is_none(),

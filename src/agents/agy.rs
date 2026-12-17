@@ -61,26 +61,26 @@ impl Agent for Agy {
     /// The chats' titles and folders are only in agy's database.
     fn summary_files(&self, root: &Path) -> Vec<PathBuf> {
         let db = root.join("conversation_summaries.db");
-        if db.is_file() && !self.stores(root).is_empty() {
-            vec![db]
-        } else {
-            Vec::new()
-        }
+        if db.is_file() { vec![db] } else { Vec::new() }
     }
 
     fn summaries(&self, db: &Path) -> Option<Vec<(String, Summary)>> {
         let conn = open_db(db)?;
         let mut stmt = conn
             .prepare(
-                "SELECT conversation_id, title, workspace_uris, parent_conversation_id <> ''
+                "SELECT conversation_id, title, workspace_uris,
+                        COALESCE(parent_conversation_id, '') <> ''
                  FROM conversation_summaries",
             )
             .ok()?;
         let rows = stmt
             .query_map([], |r| {
+                let title: Option<String> = r.get(1)?;
+                let uris: Option<String> = r.get(2)?;
                 let summary = Summary {
-                    title: clean(&r.get::<_, String>(1)?),
-                    cwd: folder(&r.get::<_, String>(2)?),
+                    title: title.as_deref().and_then(clean),
+                    auto_title: None,
+                    cwd: uris.as_deref().and_then(folder),
                     hidden: r.get(3)?,
                 };
                 Ok((r.get(0)?, summary))
@@ -107,19 +107,19 @@ impl Lines for Agy {
         }
         let step: Step = serde_json::from_slice(line).ok()?;
         let content = step.content.as_deref().unwrap_or_default();
-        let (role, text) = match (step.source, step.kind) {
+        let (role, text) = match (&*step.source, &*step.kind) {
             ("USER_EXPLICIT", "USER_INPUT") => (Role::User, request(content)),
             ("MODEL", "PLANNER_RESPONSE") => (Role::Assistant, clean(content)),
             _ => return None,
         };
-        let model = step.model.map(str::to_owned);
+        let model = step.model.as_deref().and_then(clean);
         let Some(text) = text else {
             return model.map(Event::Model);
         };
         Some(Event::Msg(Msg {
             role,
             text,
-            at: step.created_at.and_then(timestamp),
+            at: step.created_at.as_deref().and_then(timestamp),
             model,
             folder: None,
         }))
@@ -136,20 +136,39 @@ fn request(content: &str) -> Option<String> {
 fn folder(uris: &str) -> Option<String> {
     let uris: Vec<String> = serde_json::from_str(uris).ok()?;
     uris.iter().find_map(|uri| {
-        let path = percent_decode_str(uri.strip_prefix("file://")?)
-            .decode_utf8()
-            .ok()?;
-        Path::new(&*path).is_absolute().then(|| path.into_owned())
+        let rest = uri
+            .strip_prefix("file://localhost")
+            .or_else(|| uri.strip_prefix("file://"))?;
+        let decoded = percent_decode_str(rest).decode_utf8().ok()?;
+        let path = strip_windows_uri_slash(&decoded);
+        Path::new(path).is_absolute().then(|| path.to_owned())
     })
+}
+
+fn strip_windows_uri_slash(path: &str) -> &str {
+    if cfg!(windows) {
+        let bytes = path.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return &path[1..];
+        }
+    }
+    path
 }
 
 #[derive(Deserialize)]
 struct Step<'a> {
-    source: &'a str,
-    #[serde(rename = "type")]
-    kind: &'a str,
-    created_at: Option<&'a str>,
-    model: Option<&'a str>,
+    #[serde(borrow)]
+    source: Cow<'a, str>,
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    created_at: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    model: Option<Cow<'a, str>>,
     #[serde(borrow)]
     content: Option<Cow<'a, str>>,
 }
@@ -183,6 +202,12 @@ mod tests {
         let system =
             r#"{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"reminder"}"#;
         assert!(Agy.line(system.as_bytes()).is_none());
+        let escaped = r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","model":"claude\u002dopus-4-6","content":"ok"}"#;
+        let Some(Event::Msg(m)) = Agy.line(escaped.as_bytes()) else {
+            panic!()
+        };
+        assert_eq!(m.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(Agy.model_label("claude-opus-4-6"), "opus 4.6");
     }
 
     #[test]
@@ -190,6 +215,10 @@ mod tests {
         assert_eq!(
             folder(r#"["file:///home/a/my%20shop"]"#).as_deref(),
             Some("/home/a/my shop")
+        );
+        assert_eq!(
+            folder(r#"["file://localhost/home/a/shop"]"#).as_deref(),
+            Some("/home/a/shop")
         );
         assert_eq!(
             folder(r#"["https://example.com/x", "file:///home/a/x"]"#).as_deref(),

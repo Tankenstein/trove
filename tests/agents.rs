@@ -1,5 +1,5 @@
-//! Pi, Copilot CLI, Gemini CLI and OpenCode, in fake homes built from their documented formats.
-//! None of these has been tried against a real install.
+//! Pi, Copilot CLI, Gemini CLI, OpenCode and Antigravity CLI, in fake homes built to match their
+//! storage formats.
 
 mod common;
 
@@ -61,6 +61,21 @@ fn pi() {
 
     append(&path, &[json!({"type": "message", "id": "e5", "message": {"role": "user", "content": "now add a test"}}).to_string()]);
     assert_eq!(messages(&home.refresh(), "Login double submit").len(), 3);
+
+    // PI_CODING_AGENT_DIR expands `~` and keeps the default `~/.pi/agent` store alongside it.
+    let alt = home
+        .path()
+        .join("custom-pi/sessions/--shop--/2026-01-03T03-04-05-000Z_0199ef01.jsonl");
+    write_lines(
+        &alt,
+        &[
+            json!({"type": "session", "version": 3, "id": "0199ef01", "cwd": shop}).to_string(),
+            json!({"type": "message", "id": "a1", "message": {"role": "user", "content": "custom pi dir"}}).to_string(),
+        ],
+    );
+    let env = home.env().with("PI_CODING_AGENT_DIR", "~/custom-pi");
+    let conn = home.refresh_with(&env);
+    assert_eq!(search::load(&conn).unwrap().len(), 2);
 }
 
 #[test]
@@ -100,6 +115,20 @@ fn copilot() {
     assert_eq!(
         resume_command(&conn, "Checkout speed"),
         format!("cd {app} && copilot --resume={id}")
+    );
+
+    // Updating workspace.yaml alone (without touching events.jsonl) updates title and folder.
+    let app_v2 = home.project("app-v2");
+    fs::write(
+        dir.join("workspace.yaml"),
+        format!("id: {id}\nname: Renamed checkout\nsummary: Cart N+1\ncwd: {app_v2}\n"),
+    )
+    .unwrap();
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, "renamed"), ["Renamed checkout"]);
+    assert_eq!(
+        resume_command(&conn, "Renamed checkout"),
+        format!("cd {app_v2} && copilot --resume={id}")
     );
 }
 
@@ -189,8 +218,8 @@ fn agy() {
     db.execute_batch(
         "PRAGMA journal_mode = WAL;
          CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,
-             title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL,
-             parent_conversation_id TEXT NOT NULL DEFAULT '')",
+             title TEXT, workspace_uris TEXT,
+             parent_conversation_id TEXT)",
     )
     .unwrap();
     let uris = json!([format!("file://{}", shop.replace(' ', "%20"))]).to_string();
@@ -201,6 +230,39 @@ fn agy() {
     .unwrap();
     let conn = home.refresh();
     assert_eq!(titles(&conn, ""), ["Double charges"]);
+    let subagent_fts: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM fts WHERE text LIKE '%subagent%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        subagent_fts, 0,
+        "hidden agy subagent rows are cleared from FTS"
+    );
+    // Appends to a hidden subagent stay unindexed, a new pre-hidden subagent is skipped upfront,
+    // and NULL summary columns don't break reads.
+    let pre_hidden = common::id(4);
+    append(&transcript(&subagent), &[user("more subagent noise")]);
+    write_lines(
+        &transcript(&pre_hidden),
+        &[user("pre-hidden subagent text")],
+    );
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, NULL, NULL, NULL), (?2, '', ?3, ?4)",
+        params![common::id(99), pre_hidden, uris, id],
+    )
+    .unwrap();
+    let conn = home.refresh();
+    let subagent_fts: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM fts WHERE text LIKE '%subagent%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(subagent_fts, 0);
     assert_eq!(
         messages(&conn, "Double charges"),
         ["checkout charges twice", "Made the charge idempotent."]
@@ -445,4 +507,40 @@ fn an_unreadable_opencode_database_is_skipped() {
     fs::write(&path, "not a database").unwrap();
     let conn = home.refresh();
     assert_eq!(search::load(&conn).unwrap().len(), 1);
+}
+
+#[test]
+fn opencode_older_schema_and_null_parts_still_index() {
+    let home = Home::new();
+    let api = home.project("api");
+    let path = home.path().join(".local/share/opencode/opencode.db");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    // Schema without `session.model`, `session.time_archived`, or `event_sequence`.
+    conn.execute_batch(
+        "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+                              time_created INTEGER, time_updated INTEGER);
+         CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+         CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_updated INTEGER, data TEXT);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session VALUES ('ses_old', NULL, ?1, '  Legacy chat  ', 1767323045000, 1767323050000)",
+        [&api],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message VALUES ('m1', 'ses_old', 1767323046000, ?1)",
+        [json!({"role": "user"}).to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p1', 'm1', 'ses_old', 1767323046000, NULL),
+                                 ('p2', 'm1', 'ses_old', 1767323046000, ?1)",
+        [json!({"type": "text", "text": "works on older schema"}).to_string()],
+    )
+    .unwrap();
+    let index = home.refresh();
+    assert_eq!(titles(&index, "legacy"), ["Legacy chat"]);
+    assert_eq!(messages(&index, "Legacy chat"), ["works on older schema"]);
 }

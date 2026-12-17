@@ -4,23 +4,7 @@ Find any coding agent chat on your machine (Claude Code, Codex, OpenCode, Copilo
 Gemini CLI, Antigravity CLI) and pick up where you left off: in the right folder, with the
 conversation resumed.
 
-```
-$ trove stripe webhook
-  stripe webhook                                                                3 of 214
- ───────────────────────────────────────────────────────────────────────────────────────
-▌ Retry failed Stripe webhooks          claude · opus 5.5 · 42 msgs · Mar 2 · 2d
-▌ shop  the stripe webhook fires twice after a timeout, can you find out why?
-
-  Local Stripe setup for a teammate    codex · gpt-6-astra · 9 msgs · Feb 18 · 2w
-  shop-api  …forward webhook events to localhost with the Stripe CLI…
-───────────────────────────────────────────────────────────────────────────────────────
-~/code/shop · claude · opus 5.5 · 42 messages · started Mar 2 14:10 · active 2d ago
-you     the stripe webhook fires twice after a timeout, can you find out why?
-claude  The handler isn't idempotent: a retry after the 10 s timeout runs it again…
-  ⋯
-you     ship the idempotency key change
-claude  Done. Webhook events are now deduplicated on their event id…
-```
+![trove searching coding agent chats](docs/screenshot.png)
 
 Type to search titles, folders and messages. <kbd>Enter</kbd> resumes the chat, <kbd>Esc</kbd> quits.
 
@@ -110,15 +94,15 @@ chat's folder, then runs the agent's own resume command.
 | Claude Code | `projects/<folder>/<id>.jsonl` in `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.config/claude`, or any other dot-directory in your home (such as a second account's `~/.claude-2`) | `claude --resume <id>` |
 | Codex | `sessions/…/rollout-*.jsonl` and `archived_sessions/` in `$CODEX_HOME`, `~/.codex`, or any other dot-directory (such as `~/.codex-2`) | `codex resume <id>` |
 | OpenCode* | the SQLite database `~/.local/share/opencode/opencode.db` (or under `$XDG_DATA_HOME`), OpenCode 1.2 and later | `opencode --session <id>` |
-| Copilot CLI* | `~/.copilot/session-state/<id>/events.jsonl` (or under `$COPILOT_HOME`), titled by `workspace.yaml` | `copilot --resume=<id>` |
-| Pi* | `~/.pi/agent/sessions/<folder>/<time>_<id>.jsonl` (or under `$PI_CODING_AGENT_DIR`) | `pi --session <file>` |
+| Copilot CLI* | `~/.copilot/session-state/<id>/events.jsonl` (or under `$COPILOT_HOME` or another dot-directory), titled by `workspace.yaml` | `copilot --resume=<id>` |
+| Pi* | `~/.pi/agent/sessions/<folder>/<time>_<id>.jsonl` (or under `$PI_CODING_AGENT_DIR` or another dot-directory) | `pi --session <file>` |
 | Gemini CLI* | `~/.gemini/tmp/<project>/chats/session-*.jsonl` (or under `$GEMINI_CLI_HOME`), Gemini CLI 0.39 and later | `gemini --resume <id>` |
 | Antigravity CLI | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`, titled and placed by `conversation_summaries.db` | `agy --conversation <id>` |
 
 \* Untested: written from each agent's source code and docs, and tested only against files and
 databases made to match them, not against a real install. Reports and fixes are welcome.
 
-Stores shared through symlinks are read once. Subagent and review sessions aren't listed, nor
+Stores and chat files shared through symlinks are read once. Subagent and review sessions aren't listed, nor
 are `codex exec` runs, which are usually started by scripts and other agents and which Codex's
 own resume list leaves out too.
 Archived chats are shown dimmed; chats whose folder no longer exists show the folder in red.
@@ -167,9 +151,11 @@ it in `AGENTS`. Discovery, the index, search and the picker pick it up from ther
 
 `Agent` says where the chats are and how to resume one; its `format` says how to read them.
 Most agents keep each chat in an append-only file of JSON lines: implement `Lines`, with `line`
-to read one line and `header` for what the file says about the whole chat, like a header line.
-An agent that keeps all its chats in a database implements `Database` instead, with `versions`
-and `read` (see `opencode.rs`).
+to read one line and `start_header` for what the first line says about the whole chat. An agent
+that keeps all its chats in a database implements `Database` instead, with `versions` and `read`
+(see `opencode.rs`). If titles, folders or hidden flags live in sidecar files or databases outside
+the chat files, implement `summary_files` and `summaries` on `Agent` so updates are picked up even
+when chat files haven't changed.
 
 ## License
 

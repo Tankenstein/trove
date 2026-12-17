@@ -36,9 +36,18 @@ impl Env {
         self.vars.get(key).map(PathBuf::as_path)
     }
 
+    /// Reads a path variable, expanding a leading `~` against `home`.
+    pub fn path_var(&self, key: &str) -> Option<PathBuf> {
+        let path = self.var(key)?;
+        match path.strip_prefix("~") {
+            Ok(rest) => Some(self.home.join(rest)),
+            Err(_) => Some(path.to_owned()),
+        }
+    }
+
     pub fn config_dir(&self) -> PathBuf {
-        self.var("XDG_CONFIG_HOME")
-            .map_or_else(|| self.home.join(".config"), Path::to_owned)
+        self.path_var("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| self.home.join(".config"))
     }
 
     pub fn home_str(&self) -> &str {

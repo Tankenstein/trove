@@ -3,7 +3,7 @@ use ratatui::text::{Line, Span};
 
 use super::{App, agent_style, dim};
 use crate::agents::{Agent, Role};
-use crate::display::{ago, datetime, started, tilde};
+use crate::display::{ago, datetime, printable, started, tilde};
 use crate::index::row_message;
 use crate::search::{Excerpt, Session};
 use crate::text::{self, Chars};
@@ -13,7 +13,7 @@ const MESSAGE_LINES: usize = 4;
 
 impl App<'_> {
     fn preview_header(&self, s: &Session, width: usize, beside: bool) -> Vec<Line<'static>> {
-        let gone = self.gone.get(&s.id).copied().unwrap_or(false);
+        let gone = self.gone.get(&s.cwd).copied().unwrap_or(false);
         let folder_style = if gone {
             Style::new().fg(Color::Red)
         } else {
@@ -21,7 +21,7 @@ impl App<'_> {
         };
         let plural = if s.messages == 1 { "" } else { "s" };
         let mut about = vec![
-            Span::styled(tilde(&s.cwd, &self.home), folder_style),
+            Span::styled(printable(&tilde(&s.cwd, &self.home)), folder_style),
             Span::styled(" · ", dim()),
             Span::styled(s.agent.name(), agent_style(s.agent)),
         ];
@@ -77,7 +77,7 @@ impl App<'_> {
         let text_width = width.saturating_sub(LABEL).max(8);
         let bodies: Vec<Vec<Chars>> = excerpts
             .iter()
-            .map(|e| text::markdown(&e.text, &self.query.tokens, text_width))
+            .map(|e| text::markdown(&e.text, &self.query.tokens, text_width, MESSAGE_LINES + 1))
             .collect();
         let heights: Vec<usize> = bodies.iter().map(|b| b.len().max(1)).collect();
         let (required, optional) = priorities(excerpts, matches);

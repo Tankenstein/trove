@@ -27,22 +27,35 @@ pub fn discover(env: &Env) -> Discovery {
     if let Ok(entries) = fs::read_dir(&env.home) {
         let mut dots: Vec<PathBuf> = entries
             .flatten()
-            .filter(|e| e.file_name().as_encoded_bytes().starts_with(b"."))
+            .filter(|e| {
+                e.file_name().as_encoded_bytes().starts_with(b".")
+                    && e.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink())
+            })
             .map(|e| e.path())
             .collect();
         dots.sort();
         roots.extend(dots);
     }
-    roots.retain(|root| root.is_absolute());
+    let mut seen_roots = HashSet::new();
+    roots.retain(|root| root.is_absolute() && seen_roots.insert(root.clone()));
 
     let mut seen = HashSet::new();
+    let mut seen_files = HashSet::new();
     let mut out = Discovery::default();
     for root in &roots {
         for &agent in AGENTS {
-            for (store, archived) in agent.stores(root) {
+            let stores = agent.stores(root);
+            if stores.is_empty() {
+                continue;
+            }
+            for (store, archived) in stores {
                 if first_visit(&mut seen, agent, &store) {
                     agent.chats(&store, &mut |path| {
-                        out.files.extend(found(path, agent, archived))
+                        if let Some((key, item)) = found(path, agent, archived)
+                            && seen_files.insert((agent.name(), key))
+                        {
+                            out.files.push(item);
+                        }
                     });
                 }
             }
@@ -65,7 +78,12 @@ fn first_visit(seen: &mut HashSet<(&str, PathBuf)>, agent: &dyn Agent, path: &Pa
     }
 }
 
-fn found(path: PathBuf, agent: &'static dyn Agent, archived: bool) -> Option<Found> {
+#[cfg(unix)]
+type FileKey = (u64, u64);
+#[cfg(not(unix))]
+type FileKey = PathBuf;
+
+fn found(path: PathBuf, agent: &'static dyn Agent, archived: bool) -> Option<(FileKey, Found)> {
     path.to_str()?;
     let meta = fs::metadata(&path).ok()?;
     if !meta.is_file() {
@@ -75,18 +93,24 @@ fn found(path: PathBuf, agent: &'static dyn Agent, archived: bool) -> Option<Fou
         .modified()
         .ok()?
         .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_nanos() as i64;
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
     #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    let (ino, key) = {
+        use std::os::unix::fs::MetadataExt;
+        let ino = meta.ino();
+        (ino, (meta.dev(), ino))
+    };
     #[cfg(not(unix))]
-    let ino = 0;
-    Some(Found {
-        path,
-        agent,
-        archived,
-        size: meta.len(),
-        mtime_ns,
-        ino,
-    })
+    let (ino, key) = (0, path.clone());
+    Some((
+        key,
+        Found {
+            path,
+            agent,
+            archived,
+            size: meta.len(),
+            mtime_ns,
+            ino,
+        },
+    ))
 }

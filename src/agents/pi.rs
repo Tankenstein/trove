@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Agent, Event, Format, Header, Lines, Msg, Role, clean, file_name, finder, lines, prompt,
-    short_model, text_of, timestamp, walk,
+    Agent, Event, Format, Header, Lines, Msg, Role, clean, file_name, finder, prompt, text_of,
+    timestamp, walk,
 };
 use crate::env::Env;
 
@@ -27,23 +27,18 @@ impl Agent for Pi {
     }
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
-        let dir = match env.var("PI_CODING_AGENT_DIR") {
-            Some(dir) => match dir.strip_prefix("~") {
-                Ok(rest) => env.home.join(rest),
-                Err(_) => dir.to_owned(),
-            },
-            None => env.home.join(".pi/agent"),
-        };
-        vec![dir]
+        let mut roots: Vec<PathBuf> = env.path_var("PI_CODING_AGENT_DIR").into_iter().collect();
+        roots.push(env.home.join(".pi/agent"));
+        roots
     }
 
     fn stores(&self, root: &Path) -> Vec<(PathBuf, bool)> {
-        let sessions = root.join("sessions");
-        if is_pi_store(&sessions) {
-            vec![(sessions, false)]
-        } else {
-            Vec::new()
-        }
+        ["sessions", "agent/sessions"]
+            .into_iter()
+            .map(|sub| root.join(sub))
+            .filter(|dir| is_pi_store(dir))
+            .map(|dir| (dir, false))
+            .collect()
     }
 
     fn chats(&self, store: &Path, found: &mut dyn FnMut(PathBuf)) {
@@ -56,10 +51,6 @@ impl Agent for Pi {
 
     fn format(&self) -> Format<'_> {
         Format::Lines(self)
-    }
-
-    fn model_label(&self, model: &str) -> String {
-        short_model(model)
     }
 
     fn resume(&self, _id: &str, file: &Path) -> Vec<String> {
@@ -76,10 +67,9 @@ impl Lines for Pi {
         session_id(file)
     }
 
-    fn header(&self, _file: &Path, data: &[u8]) -> Header {
-        lines(data)
-            .next()
-            .and_then(|l| serde_json::from_slice::<Session>(l).ok())
+    fn start_header(&self, _file: &Path, first_line: &[u8]) -> Header {
+        serde_json::from_slice::<Session>(first_line)
+            .ok()
             .filter(|s| s.kind == "session")
             .map_or_else(Header::default, |s| Header {
                 cwd: s.cwd,
@@ -127,7 +117,7 @@ impl Lines for Pi {
 fn typed(text: &str) -> Option<String> {
     if let Some(rest) = text.strip_prefix("<skill name=\"")
         && let Some((name, _)) = rest.split_once('"')
-        && let Some((_, args)) = rest.split_once("\n</skill>")
+        && let Some((_, args)) = rest.split_once("</skill>")
     {
         let args = args.trim();
         return (!args.is_empty()).then(|| format!("/skill:{name} {args}"));
@@ -255,7 +245,7 @@ mod tests {
     #[test]
     fn header_and_file_names() {
         let header = br#"{"type":"session","version":3,"id":"0199abcd","timestamp":"2026-01-02T03:04:05.000Z","cwd":"/home/a/shop"}"#;
-        let h = Pi.header(Path::new("/x"), header);
+        let h = Pi.start_header(Path::new("/x"), header);
         assert_eq!(
             (h.cwd.as_deref(), h.started),
             (Some("/home/a/shop"), Some(1_767_323_045))

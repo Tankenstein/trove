@@ -26,7 +26,7 @@ use rusqlite::Connection;
 use unicode_width::UnicodeWidthStr;
 
 use crate::agents::{AGENTS, Agent};
-use crate::display::{age, day, now, one_line, thousands};
+use crate::display::{age, day, now, one_line, printable, thousands};
 use crate::env::Env;
 use crate::index::{self, Progress};
 use crate::search::{self, Excerpt, Hit, Query, Session};
@@ -38,6 +38,8 @@ const HEIGHT_PERCENT: u32 = 70;
 const MIN_HEIGHT: u16 = 16;
 const SIDE_BY_SIDE: u16 = 130;
 const SHOW_PROGRESS_AFTER: Duration = Duration::from_millis(300);
+const PROGRESS_REDRAW: Duration = Duration::from_millis(100);
+const INDEX_POLL: Duration = Duration::from_millis(20);
 
 pub enum Outcome {
     Picked(Session),
@@ -183,17 +185,17 @@ struct Layout {
 impl Layout {
     fn new(area: Rect) -> Layout {
         let query = Rect {
-            y: area.y + 1,
-            height: 1,
+            y: area.y + 1.min(area.height),
+            height: u16::from(area.height > 1),
             ..area
         };
         let rule = Rect {
-            y: area.y + 2,
-            height: 1,
+            y: area.y + 2.min(area.height),
+            height: u16::from(area.height > 2),
             ..area
         };
         let body = Rect {
-            y: area.y + 3,
+            y: area.y + 3.min(area.height),
             height: area.height.saturating_sub(3),
             ..area
         };
@@ -273,9 +275,11 @@ struct App<'c> {
     offset: usize,
     snippets: HashMap<i64, Option<Excerpt>>,
     preview: Option<(i64, Vec<Excerpt>)>,
-    gone: HashMap<i64, bool>,
+    gone: HashMap<String, bool>,
     indexing: bool,
     started: Instant,
+    progress_shown: bool,
+    last_progress: Option<Instant>,
     progress: Arc<Progress>,
     error: Option<String>,
 }
@@ -300,6 +304,8 @@ impl<'c> App<'c> {
             gone: HashMap::new(),
             indexing: true,
             started: Instant::now(),
+            progress_shown: false,
+            last_progress: None,
             progress,
             error: None,
         };
@@ -315,20 +321,26 @@ impl<'c> App<'c> {
         let mut dirty = true;
         loop {
             if dirty {
+                term.autoresize()?;
                 let area = term.get_frame().area();
                 let layout = Layout::new(area);
                 self.prepare(&layout)?;
+                if self.indexing && self.started.elapsed() > SHOW_PROGRESS_AFTER {
+                    self.progress_shown = true;
+                    self.last_progress = Some(Instant::now());
+                }
                 term.draw(|f| self.draw(f, &layout))?;
             }
-            let (timeout, progress) = if self.indexing {
-                (
-                    Duration::from_millis(100),
-                    self.started.elapsed() > SHOW_PROGRESS_AFTER,
-                )
+            let (timeout, progress_tick) = if self.indexing {
+                let tick = self.started.elapsed() > SHOW_PROGRESS_AFTER
+                    && self
+                        .last_progress
+                        .is_none_or(|t| t.elapsed() >= PROGRESS_REDRAW);
+                (INDEX_POLL, tick)
             } else {
                 (Duration::from_secs(60), false)
             };
-            dirty = progress;
+            dirty = progress_tick;
             if event::poll(timeout)? {
                 loop {
                     match event::read()? {
@@ -337,11 +349,15 @@ impl<'c> App<'c> {
                             if let Some(outcome) = self.key(key, page)? {
                                 return Ok(outcome);
                             }
+                            dirty = true;
                         }
-                        Event::Paste(text) => self.edit(|q| q.push_str(&one_line(&text))),
+                        Event::Paste(text) => {
+                            self.edit(|q| q.push_str(&one_line(&text)));
+                            dirty = true;
+                        }
+                        Event::Resize(_, _) => dirty = true,
                         _ => {}
                     }
-                    dirty = true;
                     if !event::poll(Duration::ZERO)? {
                         break;
                     }
@@ -352,10 +368,15 @@ impl<'c> App<'c> {
             }
             let mut reload = false;
             while let Ok(update) = rx.try_recv() {
-                reload = true;
-                if let Update::Done(err) = update {
-                    self.indexing = false;
-                    self.error = err;
+                match update {
+                    Update::Committed => reload = true,
+                    Update::Done(err) => {
+                        self.indexing = false;
+                        self.error = err;
+                        if self.progress_shown || self.sessions.is_empty() || self.error.is_some() {
+                            dirty = true;
+                        }
+                    }
                 }
             }
             if reload {
@@ -397,10 +418,7 @@ impl<'c> App<'c> {
                 q.pop();
             }),
             KeyCode::Char('u') if ctrl => self.edit(String::clear),
-            KeyCode::Char('w') if ctrl => self.edit(|q| {
-                q.truncate(q.trim_end().len());
-                q.truncate(q.rfind(char::is_whitespace).map_or(0, |i| i + 1));
-            }),
+            KeyCode::Char('w') if ctrl => self.edit(drop_last_word),
             KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.edit(|q| q.push(c))
             }
@@ -436,14 +454,14 @@ impl<'c> App<'c> {
             .hits
             .get(self.selected)
             .map(|h| self.sessions[h.idx].id);
+        let rel = self.selected.saturating_sub(self.offset);
         self.sessions = search::load(self.conn)?;
         self.search()?;
-        if let Some(id) = keep {
-            self.selected = self
-                .hits
-                .iter()
-                .position(|h| self.sessions[h.idx].id == id)
-                .unwrap_or(0);
+        if let Some(id) = keep
+            && let Some(pos) = self.hits.iter().position(|h| self.sessions[h.idx].id == id)
+        {
+            self.selected = pos;
+            self.offset = pos.saturating_sub(rel);
         }
         Ok(())
     }
@@ -463,9 +481,9 @@ impl<'c> App<'c> {
         for i in self.offset..(self.offset + page).min(self.hits.len()) {
             let hit = &self.hits[i];
             let s = &self.sessions[hit.idx];
-            self.gone
-                .entry(s.id)
-                .or_insert_with(|| !Path::new(&s.cwd).is_dir());
+            if !self.gone.contains_key(&s.cwd) {
+                self.gone.insert(s.cwd.clone(), !Path::new(&s.cwd).is_dir());
+            }
             if let Some(&row) = hit.rows.first()
                 && !self.snippets.contains_key(&row)
             {
@@ -487,10 +505,13 @@ impl<'c> App<'c> {
     fn draw(&self, f: &mut Frame, layout: &Layout) {
         let status = self.status();
         let width = layout.query.width as usize;
-        let (text, style) = if self.text.is_empty() {
-            ("Search chats".to_owned(), dim())
+        let max_input = width.saturating_sub(2 + status.width() + 2);
+        let (text, style, cursor_offset) = if self.text.is_empty() {
+            (text::cut_str("Search chats", max_input), dim(), 0)
         } else {
-            (self.text.clone(), Style::new())
+            let shown = tail_fit(&self.text, max_input);
+            let w = shown.width();
+            (shown, Style::new(), w)
         };
         let pad = width.saturating_sub(2 + text.width() + status.width() + 1);
         let query = Line::from(vec![
@@ -544,12 +565,14 @@ impl<'c> App<'c> {
             f.render_widget(Paragraph::new(lines), area);
         }
 
-        let x = (2 + self.text.width()).min(width.saturating_sub(1)) as u16;
-        f.set_cursor_position(Position::new(layout.query.x + x, layout.query.y));
+        if layout.query.height > 0 && layout.query.width > 0 {
+            let x = (2 + cursor_offset).min(width.saturating_sub(1)) as u16;
+            f.set_cursor_position(Position::new(layout.query.x + x, layout.query.y));
+        }
     }
 
     fn model(&self, s: &Session) -> Option<String> {
-        (!s.model.is_empty()).then(|| text::cut_str(&s.agent.model_label(&s.model), 14))
+        (!s.model.is_empty()).then(|| text::cut_str(&printable(&s.agent.model_label(&s.model)), 14))
     }
 
     fn row(&self, hit: &Hit, selected: bool, width: usize) -> [Line<'static>; 2] {
@@ -596,8 +619,11 @@ impl<'c> App<'c> {
         first.push(Span::styled(agent, agent_style(s.agent)));
         first.push(Span::styled(details, dim()));
 
-        let gone = self.gone.get(&s.id).copied().unwrap_or(false);
-        let folder = text::cut_str(&folder_name(&s.cwd, &self.home), (width / 4).max(12));
+        let gone = self.gone.get(&s.cwd).copied().unwrap_or(false);
+        let folder = text::cut_str(
+            &printable(&folder_name(&s.cwd, &self.home)),
+            (width / 4).max(12),
+        );
         let folder_style = if gone {
             Style::new().fg(Color::Red).add_modifier(Modifier::DIM)
         } else {
@@ -651,6 +677,37 @@ impl<'c> App<'c> {
     }
 }
 
+fn drop_last_word(q: &mut String) {
+    q.truncate(q.trim_end().len());
+    let keep = q
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    q.truncate(keep);
+}
+
+/// Shows the end of `s` within `width` columns, prefixed with `…` when it overflows.
+fn tail_fit(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if s.width() <= width {
+        return s.to_owned();
+    }
+    let mut used = 1; // leading ellipsis
+    let mut start = s.len();
+    for (i, c) in s.char_indices().rev() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + cw > width {
+            break;
+        }
+        used += cw;
+        start = i;
+    }
+    format!("…{}", &s[start..])
+}
+
 fn divider_lines(area: Rect, beside: bool) -> Vec<Line<'static>> {
     if beside {
         vec![Line::styled("│", dim()); area.height as usize]
@@ -689,5 +746,24 @@ mod tests {
         assert_eq!(folder_name("/home/a/code/shop/", "/home/a"), "shop");
         assert_eq!(folder_name("/home/a", "/home/a"), "~");
         assert_eq!(folder_name("/", "/home/a"), "/");
+    }
+
+    #[test]
+    fn ctrl_w_handles_unicode_whitespace() {
+        let mut s = "hello\u{00a0}world".to_owned();
+        drop_last_word(&mut s);
+        assert_eq!(s, "hello\u{00a0}");
+        drop_last_word(&mut s);
+        assert_eq!(s, "");
+        let mut cjk = "alpha\u{3000}beta".to_owned();
+        drop_last_word(&mut cjk);
+        assert_eq!(cjk, "alpha\u{3000}");
+    }
+
+    #[test]
+    fn tail_fit_scrolls_long_queries() {
+        assert_eq!(tail_fit("short", 10), "short");
+        assert_eq!(tail_fit("abcdefghij", 6), "…fghij");
+        assert_eq!(tail_fit("日本語テスト", 7), "…テスト");
     }
 }

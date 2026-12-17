@@ -160,12 +160,12 @@ fn ignores_what_isnt_a_chat() {
     assert!(titles(&conn, "exec transcript").is_empty());
     let text: i64 = conn
         .query_row(
-            "SELECT count(*) FROM fts WHERE text LIKE '%review transcript%' OR text LIKE '%exec transcript%'",
+            "SELECT count(*) FROM fts WHERE text LIKE '%review transcript%' OR text LIKE '%exec transcript%' OR text LIKE '%codex%'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(text, 0, "text of hidden sessions isn't indexed");
+    assert_eq!(text, 0, "hidden sessions leave no rows in FTS");
 }
 
 #[test]
@@ -672,6 +672,14 @@ fn reports_progress_and_commits_as_it_goes() {
     assert!(commits >= 1);
     assert!(progress.total.load(Relaxed) > 0);
     assert_eq!(progress.done.load(Relaxed), progress.total.load(Relaxed));
+
+    // A no-op refresh writes nothing and emits zero commits.
+    let mut noop_commits = 0;
+    index::refresh(&conn, &db, &home.env(), &progress, &mut || {
+        noop_commits += 1;
+    })
+    .unwrap();
+    assert_eq!(noop_commits, 0);
 }
 
 #[test]
@@ -872,4 +880,58 @@ fn longer_chats_rank_a_little_higher() {
         titles(&conn, "billing"),
         ["Billing", "Long chat", "Short chat"]
     );
+}
+
+#[test]
+fn pure_punctuation_queries_match_nothing() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    home.claude(
+        ".claude",
+        &shop,
+        &id(1),
+        &[claude::user("real conversation", &shop)],
+    );
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, ""), ["real conversation"]);
+    assert!(titles(&conn, "---").is_empty());
+    assert!(titles(&conn, "???").is_empty());
+}
+
+#[test]
+fn diacritic_queries_match_and_center_excerpts() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let body = format!("{} café menu pricing", "filler words ".repeat(20));
+    home.claude(".claude", &shop, &id(1), &[claude::user(&body, &shop)]);
+    let conn = home.refresh();
+    let sessions = search::load(&conn).unwrap();
+    let q = search::query(&conn, "cafe").unwrap();
+    let hits = search::search(&conn, &sessions, &q, Path::new("/"), common::now()).unwrap();
+    assert_eq!(hits.len(), 1);
+    let snippet = search::snippet(&conn, &q, hits[0].rows[0])
+        .unwrap()
+        .unwrap();
+    assert!(snippet.text.contains("café"), "{}", snippet.text);
+}
+
+#[test]
+fn symlinked_chat_files_are_not_double_indexed() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let first = home.claude(
+        ".claude",
+        &shop,
+        &id(1),
+        &[claude::user("unique symlinked prompt", &shop)],
+    );
+    let link = first.with_file_name(format!("{}.jsonl", id(2)));
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let conn = home.refresh();
+    let fts_msgs: i64 = conn
+        .query_row("SELECT count(*) FROM fts WHERE rowid & 3 <> 0", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(fts_msgs, 1);
 }
