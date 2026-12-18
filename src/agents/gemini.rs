@@ -2,19 +2,14 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use memchr::memmem::Finder;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Agent, Event, Format, Header, Lines, Msg, Role, clean, file_name, finder, prompt, text_of,
-    timestamp,
+    Agent, Event, Format, Header, Lines, Msg, Role, Store, TopLevel, clean, file_name, prompt,
+    text_of, timestamp, top_level_flag_or_str,
 };
 use crate::env::Env;
-
-finder!(USER, br#""type":"user""#);
-finder!(GEMINI, br#""type":"gemini""#);
-finder!(SET, br#""$set""#);
 
 pub struct Gemini;
 
@@ -35,14 +30,14 @@ impl Agent for Gemini {
             .collect();
         roots.push(env.home.join(".gemini"));
         // Where chats go under the macOS sandbox.
-        roots.push(env.home.join(".cache/.gemini"));
+        roots.push(env.home.join(".cache").join(".gemini"));
         roots
     }
 
-    fn stores(&self, root: &Path) -> Vec<(PathBuf, bool)> {
+    fn stores(&self, root: &Path) -> Vec<Store> {
         let tmp = root.join("tmp");
         if tmp.is_dir() && file_name(root) == ".gemini" {
-            vec![(tmp, false)]
+            vec![Store::active(tmp)]
         } else {
             Vec::new()
         }
@@ -102,14 +97,15 @@ impl Lines for Gemini {
     }
 
     fn line(&self, b: &[u8]) -> Option<Event> {
-        let has = |f: &Finder| f.find(b).is_some();
-        if has(&SET)
-            && let Ok(Set { set: Some(s) }) = serde_json::from_slice::<Set>(b)
-        {
-            return s.summary.as_deref().and_then(clean).map(Event::AutoTitle);
-        }
-        if !(has(&USER) || has(&GEMINI)) {
-            return None;
+        match top_level_flag_or_str(b, b"$set", b"type")? {
+            TopLevel::Flag => {
+                let Set { set: Some(s) } = serde_json::from_slice::<Set>(b).ok()? else {
+                    return None;
+                };
+                return s.summary.as_deref().and_then(clean).map(Event::AutoTitle);
+            }
+            TopLevel::Str(k) if matches!(&*k, b"user" | b"gemini") => {}
+            TopLevel::Str(_) => return None,
         }
         let l: Record = serde_json::from_slice(b).ok()?;
         let role = match &*l.kind {
@@ -117,22 +113,33 @@ impl Lines for Gemini {
             "gemini" => Role::Assistant,
             _ => return None,
         };
+        let model = l.model.as_deref().and_then(clean);
         // A prompt as typed, before `@file` references were replaced by the files.
         let typed = match role {
-            Role::User => l.display_content.and_then(text_of),
+            Role::User => l
+                .display_content
+                .and_then(text_of)
+                .filter(|t| !t.trim().is_empty()),
             Role::Assistant => None,
         };
-        let text = typed.or_else(|| l.content.and_then(text_of))?;
-        let text = match role {
-            Role::User if is_command(&text) => return None,
-            Role::User => prompt(&text)?,
-            Role::Assistant => clean(&text)?,
+        let text = typed
+            .or_else(|| l.content.and_then(text_of))
+            .and_then(|t| match role {
+                Role::User if is_command(&t) => None,
+                Role::User => prompt(&t),
+                Role::Assistant => clean(&t),
+            });
+        let Some(text) = text else {
+            return (role == Role::Assistant)
+                .then_some(model)
+                .flatten()
+                .map(Event::Model);
         };
         Some(Event::Msg(Msg {
             role,
             text,
             at: l.timestamp.as_deref().and_then(timestamp),
-            model: l.model.map(Cow::into_owned),
+            model,
             folder: None,
         }))
     }
@@ -235,6 +242,15 @@ mod tests {
         assert_eq!(msg(file), Some((Role::User, "explain @a.rs".into())));
         let nested = r#"{"id":"m7","type":"gemini","content":"Ran it.","toolCalls":[{"result":[{"type":"user"}]}]}"#;
         assert_eq!(msg(nested), Some((Role::Assistant, "Ran it.".into())));
+        let empty_display = r#"{"id":"m8","type":"user","displayContent":"","content":[{"text":"fallback prompt"}]}"#;
+        assert_eq!(
+            msg(empty_display),
+            Some((Role::User, "fallback prompt".into()))
+        );
+        let tool_only = r#"{"id":"m9","type":"gemini","content":"","model":"gemini-3-pro","toolCalls":[{"name":"shell"}]}"#;
+        assert!(
+            matches!(Gemini.line(tool_only.as_bytes()), Some(Event::Model(m)) if m == "gemini-3-pro")
+        );
     }
 
     #[test]

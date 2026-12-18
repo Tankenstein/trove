@@ -15,7 +15,11 @@ pub fn command(s: &Session, q: Quoting) -> String {
         .iter()
         .map(|w| quote(w, q))
         .collect();
-    format!("cd {} && {}", quote(&s.cwd, q), words.join(" "))
+    if Path::new(&s.cwd).is_absolute() {
+        format!("cd {} && {}", quote(&s.cwd, q), words.join(" "))
+    } else {
+        words.join(" ")
+    }
 }
 
 pub fn resume(s: &Session, env: &Env) -> Result<ExitCode> {
@@ -57,7 +61,14 @@ pub fn resume(s: &Session, env: &Env) -> Result<ExitCode> {
         let status = child
             .status()
             .map_err(|e| anyhow::anyhow!("couldn't start {bin}: {e}"))?;
-        Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+        let code = status.code().map_or(1, |c| {
+            if c == 0 {
+                0
+            } else {
+                u8::try_from(c).unwrap_or(1).max(1)
+            }
+        });
+        Ok(ExitCode::from(code))
     }
 }
 
@@ -89,13 +100,31 @@ mod tests {
 
     #[test]
     fn commands() {
+        let (plain, spaced) = if cfg!(windows) {
+            (r"C:\Users\a\shop", r"C:\Users\a\my shop")
+        } else {
+            ("/Users/a/shop", "/Users/a/my shop")
+        };
         assert_eq!(
-            command(&session(&Claude, "/Users/a/shop"), Quoting::Posix),
-            "cd /Users/a/shop && claude --resume 7c6b5a49-3827-4165-8e0d-9f8a7b6c5d4e"
+            command(&session(&Claude, plain), Quoting::Posix),
+            format!(
+                "cd {} && claude --resume 7c6b5a49-3827-4165-8e0d-9f8a7b6c5d4e",
+                quote(plain, Quoting::Posix)
+            )
         );
         assert_eq!(
-            command(&session(&Codex, "/Users/a/my shop"), Quoting::Posix),
-            "cd '/Users/a/my shop' && codex resume 7c6b5a49-3827-4165-8e0d-9f8a7b6c5d4e"
+            command(&session(&Codex, spaced), Quoting::Posix),
+            format!(
+                "cd {} && codex resume 7c6b5a49-3827-4165-8e0d-9f8a7b6c5d4e",
+                quote(spaced, Quoting::Posix)
+            )
         );
+        // Non-absolute / option-like cwd values never emit `cd -` or `cd -P`.
+        for bad in ["", "-", "-P", "relative/dir"] {
+            assert_eq!(
+                command(&session(&Claude, bad), Quoting::Posix),
+                "claude --resume 7c6b5a49-3827-4165-8e0d-9f8a7b6c5d4e"
+            );
+        }
     }
 }

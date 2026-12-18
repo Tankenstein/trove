@@ -72,7 +72,7 @@ pub fn datetime(ts: i64, tz: &TimeZone) -> String {
 
 pub fn strip_home<'a>(path: &'a str, home: &str) -> Option<&'a str> {
     let rest = path.strip_prefix(home)?;
-    (!home.is_empty() && (rest.is_empty() || rest.starts_with('/'))).then_some(rest)
+    (!home.is_empty() && (rest.is_empty() || rest.starts_with(['/', '\\']))).then_some(rest)
 }
 
 pub fn tilde(path: &str, home: &str) -> String {
@@ -82,11 +82,17 @@ pub fn tilde(path: &str, home: &str) -> String {
     }
 }
 
+/// Control characters and Unicode BiDi override/isolate controls that shouldn't reach a terminal.
+#[inline]
+pub(crate) fn is_unsafe_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 pub fn one_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = false;
     for c in s.chars() {
-        if c.is_whitespace() || c.is_control() {
+        if c.is_whitespace() || is_unsafe_char(c) {
             space = !out.is_empty();
         } else {
             if space {
@@ -101,7 +107,7 @@ pub fn one_line(s: &str) -> String {
 
 pub fn printable(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if is_unsafe_char(c) { '?' } else { c })
         .collect()
 }
 
@@ -110,7 +116,7 @@ pub fn printable_text(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '\n' | '\t' => c,
-            c if c.is_control() => '?',
+            c if is_unsafe_char(c) => '?',
             c => c,
         })
         .collect()
@@ -151,6 +157,7 @@ mod tests {
         assert_eq!(tilde("/Users/a/x", "/Users/a"), "~/x");
         assert_eq!(tilde("/Users/a", "/Users/a"), "~");
         assert_eq!(tilde("/Users/ab/x", "/Users/a"), "/Users/ab/x");
+        assert_eq!(tilde(r"C:\Users\a\x", r"C:\Users\a"), r"~\x");
         assert_eq!(tilde("/tmp", ""), "/tmp");
     }
 
@@ -181,6 +188,7 @@ mod tests {
     fn printable_strips_escapes() {
         assert_eq!(printable("/a/\x1b[31mred\x07"), "/a/?[31mred?");
         assert_eq!(printable("/a/café b"), "/a/café b");
+        assert_eq!(printable("a\u{202e}b"), "a?b");
     }
 
     #[test]

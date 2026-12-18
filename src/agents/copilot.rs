@@ -2,19 +2,14 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use memchr::memmem::Finder;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Agent, Event, Format, Header, Lines, Msg, Role, Summary, clean, file_name, finder, prompt,
-    text_of, timestamp,
+    Agent, Event, Format, Header, Lines, Msg, Role, Store, Summary, clean, file_name, prompt,
+    text_of, timestamp, top_level_str,
 };
 use crate::env::Env;
-
-finder!(USER_MESSAGE, br#""type":"user.message""#);
-finder!(ASSISTANT_MESSAGE, br#""type":"assistant.message""#);
-finder!(MODEL_CHANGE, br#""type":"session.model_change""#);
 
 pub struct Copilot;
 
@@ -33,10 +28,10 @@ impl Agent for Copilot {
         roots
     }
 
-    fn stores(&self, root: &Path) -> Vec<(PathBuf, bool)> {
+    fn stores(&self, root: &Path) -> Vec<Store> {
         let sessions = root.join("session-state");
         if sessions.is_dir() {
-            vec![(sessions, false)]
+            vec![Store::active(sessions)]
         } else {
             Vec::new()
         }
@@ -61,11 +56,13 @@ impl Agent for Copilot {
         let Ok(entries) = fs::read_dir(root.join("session-state")) else {
             return Vec::new();
         };
-        entries
+        let mut files: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path().join("workspace.yaml"))
             .filter(|p| p.is_file())
-            .collect()
+            .collect();
+        files.sort();
+        files
     }
 
     fn summaries(&self, file: &Path) -> Option<Vec<(String, Summary)>> {
@@ -99,8 +96,10 @@ impl Lines for Copilot {
     }
 
     fn line(&self, b: &[u8]) -> Option<Event> {
-        let has = |f: &Finder| f.find(b).is_some();
-        if !(has(&USER_MESSAGE) || has(&ASSISTANT_MESSAGE) || has(&MODEL_CHANGE)) {
+        if !matches!(
+            top_level_str(b, b"type").as_deref(),
+            Some(b"user.message" | b"assistant.message" | b"session.model_change")
+        ) {
             return None;
         }
         let l: Line = serde_json::from_slice(b).ok()?;
@@ -118,16 +117,22 @@ impl Lines for Copilot {
             "session.model_change" => return clean(&data.new_model?).map(Event::Model),
             _ => return None,
         };
-        let text = text_of(data.content?)?;
-        let text = match role {
-            Role::User => prompt(&text)?,
-            Role::Assistant => clean(&text)?,
+        let model = data.model.as_deref().and_then(clean);
+        let text = data.content.and_then(text_of).and_then(|t| match role {
+            Role::User => prompt(&t),
+            Role::Assistant => clean(&t),
+        });
+        let Some(text) = text else {
+            return (role == Role::Assistant)
+                .then_some(model)
+                .flatten()
+                .map(Event::Model);
         };
         Some(Event::Msg(Msg {
             role,
             text,
             at: l.timestamp.as_deref().and_then(timestamp),
-            model: data.model.map(Cow::into_owned),
+            model,
             folder: None,
         }))
     }

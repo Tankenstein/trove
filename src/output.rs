@@ -10,7 +10,9 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::agents::Role;
-use crate::display::{age, datetime, iso, now, one_line, printable, printable_text, tilde};
+use crate::display::{
+    age, datetime, is_unsafe_char, iso, now, one_line, printable, printable_text, tilde,
+};
 use crate::env::Env;
 use crate::index::{self, Progress};
 use crate::resume;
@@ -33,14 +35,14 @@ pub fn matches(env: &Env, db: &Path, words: &str, json: bool) -> Result<ExitCode
                 .iter()
                 .filter_map(|&row| search::snippet(&conn, &query, row).transpose())
                 .collect::<Result<_>>()?;
-            serde_json::to_string(&Found {
+            json_safe(serde_json::to_string(&Found {
                 chat: Summary::of(s),
                 matches: matches.iter().map(Message::of).collect(),
-            })?
+            })?)
         } else {
             format!(
                 "{}\t{}\t{}\t{}\t{}",
-                age(now - s.updated),
+                age(now.saturating_sub(s.updated)),
                 s.agent.name(),
                 printable(&tilde(&s.cwd, env.home_str())),
                 one_line(&s.title),
@@ -70,10 +72,10 @@ pub fn show(env: &Env, db: &Path, ids: &[String], json: bool) -> Result<ExitCode
         for s in chats {
             let transcript = search::transcript(&conn, s.id)?;
             let text = if json {
-                serde_json::to_string(&Shown {
+                json_safe(serde_json::to_string(&Shown {
                     chat: Summary::of(s),
                     transcript: transcript.iter().map(Message::of).collect(),
-                })?
+                })?)
             } else {
                 conversation(s, &transcript, &tz)
             };
@@ -88,7 +90,7 @@ pub fn show(env: &Env, db: &Path, ids: &[String], json: bool) -> Result<ExitCode
 /// Prints the chat picked with `--pick`: its resume command, or its details as JSON.
 pub fn picked(env: &Env, s: &Session, json: bool) -> Result<ExitCode> {
     let line = if json {
-        serde_json::to_string(&Summary::of(s))?
+        json_safe(serde_json::to_string(&Summary::of(s))?)
     } else {
         printable(&resume::command(s, Quoting::of(env)))
     };
@@ -130,6 +132,24 @@ fn conversation(s: &Session, transcript: &[Excerpt], tz: &TimeZone) -> String {
             Role::Assistant => s.agent.name(),
         };
         let _ = write!(out, "\n## {who}\n\n{}\n", printable_text(&m.text));
+    }
+    out
+}
+
+/// Escapes control characters (`DEL`, C1 controls) and Unicode BiDi override/isolate controls as
+/// `\uXXXX` so `--json` printed to a terminal never emits unsafe terminal/BiDi sequences while
+/// remaining lossless, valid JSON.
+fn json_safe(s: String) -> String {
+    if !s.chars().any(is_unsafe_char) {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_unsafe_char(c) {
+            let _ = write!(out, "\\u{:04x}", c as u32);
+        } else {
+            out.push(c);
+        }
     }
     out
 }
@@ -214,5 +234,20 @@ impl<'a> Message<'a> {
             role,
             text: &e.text,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_safe_escapes_del_c1_and_bidi_controls() {
+        let input = "ok\x7f\u{009b}31m\u{009d}title\u{202e}rtl\u{2066}iso";
+        let raw = serde_json::to_string(input).unwrap();
+        let safe = json_safe(raw);
+        assert!(!safe.chars().any(is_unsafe_char));
+        let decoded: String = serde_json::from_str(&safe).unwrap();
+        assert_eq!(decoded, input);
     }
 }

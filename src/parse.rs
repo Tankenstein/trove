@@ -4,9 +4,9 @@ use std::path::Path;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::agents::{Chat, Event, Lines, Msg, Role, clean, lines, prompt, truncate};
+use crate::agents::{Chat, Event, Lines, Msg, Role, clean, clean_cwd, lines, prompt, truncate};
+use crate::index::MAX_MESSAGES;
 
-const MAX_MSGS: u32 = (1 << 22) - 1;
 const CHUNK: usize = 2 << 20;
 const RECENT: usize = 64;
 
@@ -16,6 +16,7 @@ const RECENT: usize = 64;
 pub struct State {
     pub next_msg: u32,
     pub cwd: String,
+    #[serde(skip)]
     pub hidden: bool,
     pub recent: VecDeque<u64>,
     /// A hash of the end of what was read, to tell next time that the file only grew.
@@ -26,6 +27,7 @@ pub struct State {
 pub struct Parsed {
     pub messages: Vec<(u32, Role, String)>,
     pub sid: Option<String>,
+    pub cwd: Option<String>,
     pub title: Option<String>,
     pub auto_title: Option<String>,
     pub first_prompt: Option<String>,
@@ -35,26 +37,32 @@ pub struct Parsed {
     pub last_prompt: Option<String>,
 }
 
+pub struct Block<'a> {
+    pub data: &'a [u8],
+    pub at_start: bool,
+    pub eof: bool,
+    pub parallel: bool,
+}
+
 pub fn parse(
     format: &dyn Lines,
     file: &Path,
-    data: &[u8],
-    offset: u64,
-    eof: bool,
+    block: Block<'_>,
     state: &mut State,
     out: &mut Parsed,
 ) -> usize {
-    let end = complete_len(data, eof);
-    let body = &data[..end];
-    if offset == 0
+    let end = complete_len(block.data, block.eof);
+    let body = &block.data[..end];
+    if block.at_start
         && let Some(first) = lines(body).next()
     {
         let header = format.start_header(file, first);
         if out.sid.is_none() {
             out.sid = format.session_id(file).or(header.id);
         }
-        if let Some(cwd) = header.cwd {
-            state.cwd = cwd;
+        if let Some(cwd) = header.cwd.as_deref().and_then(clean_cwd) {
+            state.cwd = cwd.clone();
+            out.cwd = Some(cwd);
         }
         state.hidden |= header.hidden;
         out.started = out.started.or(header.started);
@@ -67,11 +75,16 @@ pub fn parse(
     if state.hidden {
         return end;
     }
-    if let Some(cwd) = format.resolve_cwd(file, body, &state.cwd) {
-        state.cwd = cwd;
+    if let Some(cwd) = format
+        .resolve_cwd(file, body, &state.cwd)
+        .as_deref()
+        .and_then(clean_cwd)
+    {
+        state.cwd = cwd.clone();
+        out.cwd = Some(cwd);
     }
 
-    let events: Vec<Event> = if body.len() > CHUNK {
+    let events: Vec<Event> = if block.parallel && body.len() > CHUNK {
         let parts: Vec<Vec<Event>> = chunks(body, CHUNK)
             .par_iter()
             .map(|c| scan(format, c))
@@ -101,9 +114,10 @@ pub fn parse(
                     state.recent.push_back(h);
                 }
                 if state.cwd.is_empty()
-                    && let Some(folder) = folder
+                    && let Some(folder) = folder.as_deref().and_then(clean_cwd)
                 {
-                    state.cwd = folder;
+                    state.cwd = folder.clone();
+                    out.cwd = Some(folder);
                 }
                 out.started = out.started.or(at);
                 if let Some(model) = non_empty(model) {
@@ -146,7 +160,7 @@ fn record(out: &mut Parsed, state: &mut State, role: Role, text: String) {
         out.first_prompt.get_or_insert_with(|| line.clone());
         out.last_prompt = Some(line);
     }
-    if state.next_msg < MAX_MSGS {
+    if state.next_msg < MAX_MESSAGES {
         state.next_msg += 1;
         out.messages.push((state.next_msg, role, text));
     }
@@ -154,13 +168,15 @@ fn record(out: &mut Parsed, state: &mut State, role: Role, text: String) {
 
 /// A chat read whole from a database, as `parse` would have found it reading a file from the start.
 pub fn whole(id: &str, chat: Chat) -> (Parsed, State) {
+    let cwd = clean_cwd(&chat.cwd);
     let mut state = State {
-        cwd: chat.cwd,
+        cwd: cwd.clone().unwrap_or_default(),
         hidden: chat.hidden,
         ..State::default()
     };
     let mut out = Parsed {
         sid: Some(id.to_owned()),
+        cwd,
         title: non_empty(chat.title),
         model: non_empty(chat.model),
         started: chat.started,

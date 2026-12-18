@@ -1,13 +1,13 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use memchr::memmem::Finder;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Agent, Event, Format, Lines, Msg, Role, clean, file_name, finder, is_uuid, lines, prompt,
-    text_of, timestamp, walk,
+    Agent, Event, Format, Lines, Msg, Role, Store, clean, file_name, has_top_level_key, is_uuid,
+    json_array_any, lines, prompt, text_of, timestamp, top_level_field, top_level_str,
+    top_level_str_and_field, walk,
 };
 use crate::env::Env;
 
@@ -29,10 +29,10 @@ impl Agent for Claude {
         roots
     }
 
-    fn stores(&self, root: &Path) -> Vec<(PathBuf, bool)> {
+    fn stores(&self, root: &Path) -> Vec<Store> {
         let projects = root.join("projects");
         if projects.is_dir() {
-            vec![(projects, false)]
+            vec![Store::active(projects)]
         } else {
             Vec::new()
         }
@@ -78,15 +78,6 @@ impl Lines for Claude {
     }
 }
 
-finder!(USER, br#""type":"user""#);
-finder!(ASSISTANT, br#""type":"assistant""#);
-finder!(TEXT, br#""type":"text""#);
-finder!(TOOL_RESULT, br#""type":"tool_result""#);
-finder!(CUSTOM_TITLE, br#""type":"custom-title""#);
-finder!(AI_TITLE, br#""type":"ai-title""#);
-finder!(SUMMARY, br#""type":"summary""#);
-finder!(CWD, br#""cwd":""#);
-
 #[derive(Deserialize)]
 struct Line<'a> {
     #[serde(rename = "type", borrow)]
@@ -127,15 +118,60 @@ struct Origin<'a> {
     kind: Option<Cow<'a, str>>,
 }
 
+fn has_text_block(content: &[u8]) -> bool {
+    json_array_any(content, |elem| {
+        match top_level_str(elem, b"type").as_deref() {
+            Some(b"text") => true,
+            Some(_) => false,
+            None => has_top_level_key(elem, b"text"),
+        }
+    })
+}
+
+fn clean_model(model: Option<&str>) -> Option<String> {
+    // `<synthetic>` marks replies Claude Code wrote itself.
+    model.and_then(clean).filter(|m| !m.starts_with('<'))
+}
+
+fn is_excluded_line(b: &[u8]) -> bool {
+    [b"isMeta".as_slice(), b"isSidechain", b"isCompactSummary"]
+        .into_iter()
+        .any(|k| top_level_field(b, k) == Some(b"true"))
+}
+
 fn line(b: &[u8]) -> Option<Event> {
-    let has = |f: &Finder| f.find(b).is_some();
-    let user = has(&USER);
-    let assistant = has(&ASSISTANT);
-    if !(user || assistant || has(&CUSTOM_TITLE) || has(&AI_TITLE) || has(&SUMMARY)) {
-        return None;
-    }
-    if user && !assistant && has(&TOOL_RESULT) && !has(&TEXT) || assistant && !user && !has(&TEXT) {
-        return None;
+    let (kind, msg) = top_level_str_and_field(b, b"type", b"message", |k| {
+        matches!(
+            k,
+            b"user" | b"assistant" | b"custom-title" | b"ai-title" | b"summary"
+        )
+    })?;
+    match &*kind {
+        b"user" => {
+            if let Some(msg) = msg
+                && let Some(content) = top_level_field(msg, b"content")
+                && content.starts_with(b"[")
+                && !has_text_block(content)
+            {
+                return None;
+            }
+        }
+        b"assistant" => {
+            if let Some(msg) = msg
+                && let Some(content) = top_level_field(msg, b"content")
+                && content.starts_with(b"[")
+                && !has_text_block(content)
+            {
+                let model = top_level_str(msg, b"model").and_then(|m| {
+                    std::str::from_utf8(&m)
+                        .ok()
+                        .and_then(|s| clean_model(Some(s)))
+                });
+                return model.filter(|_| !is_excluded_line(b)).map(Event::Model);
+            }
+        }
+        b"custom-title" | b"ai-title" | b"summary" => {}
+        _ => return None,
     }
 
     let l: Line = serde_json::from_slice(b).ok()?;
@@ -162,20 +198,22 @@ fn message(l: Line, role: Role) -> Option<Event> {
         return None;
     }
     let message = l.message?;
-    let text = text_of(message.content?)?;
-    let text = match role {
-        Role::User => prompt(&typed(&text)?)?,
-        Role::Assistant => clean(&text)?,
+    let model = clean_model(message.model.as_deref());
+    let text = message.content.and_then(text_of).and_then(|t| match role {
+        Role::User => typed(&t).and_then(|u| prompt(&u)),
+        Role::Assistant => clean(&t),
+    });
+    let Some(text) = text else {
+        return (role == Role::Assistant)
+            .then_some(model)
+            .flatten()
+            .map(Event::Model);
     };
     Some(Event::Msg(Msg {
         role,
         text,
         at: l.timestamp.as_deref().and_then(timestamp),
-        // `<synthetic>` marks replies Claude Code wrote itself.
-        model: message
-            .model
-            .filter(|m| !m.starts_with('<'))
-            .map(Cow::into_owned),
+        model,
         folder: l.cwd.map(Cow::into_owned),
     }))
 }
@@ -234,23 +272,13 @@ fn string(raw: Option<&RawValue>) -> Option<String> {
 fn launch_folder(file: &Path, data: &[u8]) -> Option<String> {
     let dir = file.parent().map(file_name)?;
     lines(data).find_map(|line| {
-        CWD.find_iter(line).find_map(|at| {
-            let cwd = json_string_at(line, at + br#""cwd":"#.len())?;
-            project_dir_matches(dir, &cwd).then_some(cwd)
-        })
+        let raw = top_level_field(line, b"cwd")?;
+        let cwd: String = raw
+            .starts_with(b"\"")
+            .then(|| serde_json::from_slice(raw).ok())
+            .flatten()?;
+        project_dir_matches(dir, &cwd).then_some(cwd)
     })
-}
-
-fn json_string_at(line: &[u8], start: usize) -> Option<String> {
-    let mut i = start + 1;
-    while i < line.len() {
-        match line[i] {
-            b'\\' => i += 2,
-            b'"' => return serde_json::from_slice(&line[start..=i]).ok(),
-            _ => i += 1,
-        }
-    }
-    None
 }
 
 // Claude Code names a project folder after its path: characters outside `[a-zA-Z0-9]` become
@@ -336,6 +364,12 @@ mod tests {
 
         let reply = r#"{"message":{"role":"assistant","content":[{"type":"text","text":"It's a race."}]},"type":"assistant"}"#;
         assert_eq!(msg(reply), Some((Role::Assistant, "It's a race.".into())));
+
+        let plain_reply = r#"{"type":"assistant","message":{"role":"assistant","content":"Plain string reply."}}"#;
+        assert_eq!(
+            msg(plain_reply),
+            Some((Role::Assistant, "Plain string reply.".into()))
+        );
     }
 
     #[test]
@@ -353,6 +387,51 @@ mod tests {
             msg(mentioned),
             Some((Role::User, "check tool_use_id".into()))
         );
+        let pad = "x".repeat(8192);
+        let huge_tool_and_text = format!(
+            r#"{{"type":"user","message":{{"content":[{{"tool_use_id":"t1","type":"tool_result","content":"{pad}"}},{{"type":"text","text":"kept after big output"}}]}}}}"#
+        );
+        assert_eq!(
+            msg(&huge_tool_and_text),
+            Some((Role::User, "kept after big output".into()))
+        );
+        let huge_reply_tail_type = format!(
+            r#"{{"message":{{"role":"assistant","content":[{{"type":"thinking","thinking":"{pad}"}},{{"type":"text","text":"tail reply"}}]}},"type":"assistant"}}"#
+        );
+        assert_eq!(
+            msg(&huge_reply_tail_type),
+            Some((Role::Assistant, "tail reply".into()))
+        );
+        // Arbitrary JSON whitespace, spaced blocks after >64 bytes, and typeless text blocks.
+        let space_before_colon =
+            r#"{"type":"assistant","message":{"content":[{"type" :"text","text":"spaced"}]}}"#;
+        assert_eq!(
+            msg(space_before_colon),
+            Some((Role::Assistant, "spaced".into()))
+        );
+        let tab_after_colon = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\t\"text\",\"text\":\"tabbed\"}]}}";
+        assert_eq!(
+            msg(tab_after_colon),
+            Some((Role::Assistant, "tabbed".into()))
+        );
+        let delayed_spaced = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"thinking","thinking":"{pad}"}},{{"type": "text", "text": "after thinking"}}]}}}}"#
+        );
+        assert_eq!(
+            msg(&delayed_spaced),
+            Some((Role::Assistant, "after thinking".into()))
+        );
+        let typeless = r#"{"type":"assistant","message":{"content":[{"text":"no type key"}]}}"#;
+        assert_eq!(msg(typeless), Some((Role::Assistant, "no type key".into())));
+        // Textless assistant turns still preserve Event::Model (unless excluded or <synthetic>).
+        let tool_model = r#"{"type":"assistant","message":{"model":"claude-opus-4-6","content":[{"type":"tool_use","name":"Read","input":{}}]}}"#;
+        assert!(
+            matches!(super::line(tool_model.as_bytes()), Some(Event::Model(m)) if m == "claude-opus-4-6")
+        );
+        let synth_model = r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"tool_use","name":"Read","input":{}}]}}"#;
+        assert!(super::line(synth_model.as_bytes()).is_none());
+        let sidechain_model = r#"{"type":"assistant","isSidechain":true,"message":{"model":"claude-opus-4-6","content":[{"type":"tool_use","name":"Read","input":{}}]}}"#;
+        assert!(super::line(sidechain_model.as_bytes()).is_none());
     }
 
     #[test]
@@ -439,12 +518,11 @@ mod tests {
             Some("/Users/a/q\"dir")
         );
         let path =
-            Path::new("/h/projects/-Users-a-shop/7c6b5a49-3827-4165-8e0d-9f8a7b6c5d4e.jsonl");
-        let shadowed =
-            br#"{"message":{"content":[{"input":{"cwd":"/elsewhere"}}]},"cwd":"/Users/a/shop"}"#;
+            Path::new("/h/projects/-Users-a-my-app/7c6b5a49-3827-4165-8e0d-9f8a7b6c5d4e.jsonl");
+        let shadowed = br#"{"message":{"content":[{"input":{"cwd":"/Users/a/my-app"}}]},"cwd":"/Users/a/my_app"}"#;
         assert_eq!(
             launch_folder(path, shadowed).as_deref(),
-            Some("/Users/a/shop")
+            Some("/Users/a/my_app")
         );
     }
 }

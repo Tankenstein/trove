@@ -1,5 +1,6 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::{App, agent_style, dim};
 use crate::agents::{Agent, Role};
@@ -8,10 +9,9 @@ use crate::index::row_message;
 use crate::search::{Excerpt, Session};
 use crate::text::{self, Chars};
 
-const LABEL: usize = 8;
 const MESSAGE_LINES: usize = 4;
 
-impl App<'_> {
+impl App {
     fn preview_header(&self, s: &Session, width: usize, beside: bool) -> Vec<Line<'static>> {
         let gone = self.gone.get(&s.cwd).copied().unwrap_or(false);
         let folder_style = if gone {
@@ -19,7 +19,6 @@ impl App<'_> {
         } else {
             dim()
         };
-        let plural = if s.messages == 1 { "" } else { "s" };
         let mut about = vec![
             Span::styled(printable(&tilde(&s.cwd, &self.home)), folder_style),
             Span::styled(" · ", dim()),
@@ -28,23 +27,26 @@ impl App<'_> {
         if let Some(model) = self.model(s) {
             about.push(Span::styled(format!(" · {model}"), dim()));
         }
-        about.push(Span::styled(
-            format!(" · {} message{plural}", s.messages),
-            dim(),
-        ));
+        if s.messages > 0 {
+            let plural = if s.messages == 1 { "" } else { "s" };
+            about.push(Span::styled(
+                format!(" · {} message{plural}", s.messages),
+                dim(),
+            ));
+        }
         if s.archived {
             about.push(Span::styled(" · archived", dim()));
         }
         if gone {
             about.push(Span::styled(" · folder gone", Style::new().fg(Color::Red)));
         }
-        let active = format!("active {}", ago(self.now - s.updated));
+        let active = format!("active {}", ago(self.now.saturating_sub(s.updated)));
         if beside {
             let when = match datetime(s.started, &self.tz) {
                 w if w.is_empty() => active,
                 w => format!("started {w} · {active}"),
             };
-            let title = text::cut(&text::marked(&s.title, &self.query.tokens), width);
+            let title = text::cut(&text::marked(&s.title, self.query.folded()), width);
             vec![
                 Line::from(text::spans(
                     &title,
@@ -74,10 +76,32 @@ impl App<'_> {
         beside: bool,
     ) -> Vec<Line<'static>> {
         let mut lines = self.preview_header(s, width, beside);
-        let text_width = width.saturating_sub(LABEL).max(8);
+        // Derive gutter width from the agent's name so no agent ever collides with message text.
+        let label_width = s.agent.name().width().max("you".width()) + 2;
+        let text_width = width.saturating_sub(label_width).max(8);
+        if excerpts.is_empty() && !s.last_prompt.is_empty() {
+            let budget = height.saturating_sub(lines.len()).min(MESSAGE_LINES);
+            if budget == 0 {
+                return lines;
+            }
+            let body = text::markdown(&s.last_prompt, self.query.folded(), text_width, budget + 1);
+            let take = body.len().min(budget);
+            for (n, line) in body.iter().take(take).enumerate() {
+                let line = if n + 1 == take && take < body.len() {
+                    text::continued(line, text_width)
+                } else {
+                    line.clone()
+                };
+                let label = if n == 0 { "you" } else { "" };
+                let mut parts = vec![Span::styled(format!("{label:<label_width$}"), dim())];
+                parts.extend(text::spans(&line, Style::new()));
+                lines.push(Line::from(parts));
+            }
+            return lines;
+        }
         let bodies: Vec<Vec<Chars>> = excerpts
             .iter()
-            .map(|e| text::markdown(&e.text, &self.query.tokens, text_width, MESSAGE_LINES + 1))
+            .map(|e| text::markdown(&e.text, self.query.folded(), text_width, MESSAGE_LINES + 1))
             .collect();
         let heights: Vec<usize> = bodies.iter().map(|b| b.len().max(1)).collect();
         let (required, optional) = priorities(excerpts, matches);
@@ -121,7 +145,7 @@ impl App<'_> {
                     line.clone()
                 };
                 let label = if n == 0 { label } else { "" };
-                let mut parts = vec![Span::styled(format!("{label:<LABEL$}"), label_style)];
+                let mut parts = vec![Span::styled(format!("{label:<label_width$}"), label_style)];
                 parts.extend(text::spans(&line, body_style));
                 lines.push(Line::from(parts));
             }

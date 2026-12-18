@@ -6,16 +6,10 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
 use super::{
-    Agent, Event, Format, Lines, Msg, Role, Summary, clean, file_name, finder, is_uuid, open_db,
-    timestamp,
+    Agent, Event, Format, Lines, Msg, Role, Store, Summary, clean, file_name, is_uuid, open_db,
+    prompt, timestamp, top_level_str,
 };
 use crate::env::Env;
-
-/// Under each chat's folder. The `transcript.jsonl` next to it cuts long messages short.
-const TRANSCRIPT: &str = ".system_generated/logs/transcript_full.jsonl";
-
-finder!(USER_INPUT, br#""type":"USER_INPUT""#);
-finder!(PLANNER_RESPONSE, br#""type":"PLANNER_RESPONSE""#);
 
 /// Antigravity CLI.
 pub struct Agy;
@@ -30,26 +24,33 @@ impl Agent for Agy {
     }
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
-        vec![env.home.join(".gemini/antigravity-cli")]
+        vec![env.home.join(".gemini").join("antigravity-cli")]
     }
 
-    fn stores(&self, root: &Path) -> Vec<(PathBuf, bool)> {
+    fn stores(&self, root: &Path) -> Vec<Store> {
         let brain = root.join("brain");
         if file_name(root) == "antigravity-cli" && brain.is_dir() {
-            vec![(brain, false)]
+            vec![Store::active(brain)]
         } else {
             Vec::new()
         }
     }
 
-    /// Each chat has a folder named by its id.
+    /// Each chat has a folder named by its id. Under each chat's folder, `transcript.jsonl` cuts
+    /// long messages short so we read `transcript_full.jsonl`.
     fn chats(&self, store: &Path, found: &mut dyn FnMut(PathBuf)) {
         let Ok(entries) = fs::read_dir(store) else {
             return;
         };
         for entry in entries.flatten() {
             if is_uuid(&entry.file_name().to_string_lossy()) {
-                found(entry.path().join(TRANSCRIPT));
+                found(
+                    entry
+                        .path()
+                        .join(".system_generated")
+                        .join("logs")
+                        .join("transcript_full.jsonl"),
+                );
             }
         }
     }
@@ -102,7 +103,10 @@ impl Lines for Agy {
 
     fn line(&self, line: &[u8]) -> Option<Event> {
         // Most steps are tool calls and their output, skipped unread.
-        if USER_INPUT.find(line).is_none() && PLANNER_RESPONSE.find(line).is_none() {
+        if !matches!(
+            top_level_str(line, b"type").as_deref(),
+            Some(b"USER_INPUT" | b"PLANNER_RESPONSE")
+        ) {
             return None;
         }
         let step: Step = serde_json::from_slice(line).ok()?;
@@ -114,7 +118,10 @@ impl Lines for Agy {
         };
         let model = step.model.as_deref().and_then(clean);
         let Some(text) = text else {
-            return model.map(Event::Model);
+            return (role == Role::Assistant)
+                .then_some(model)
+                .flatten()
+                .map(Event::Model);
         };
         Some(Event::Msg(Msg {
             role,
@@ -129,7 +136,7 @@ impl Lines for Agy {
 /// agy wraps what was typed in `<USER_REQUEST>` and follows it with context of its own.
 fn request(content: &str) -> Option<String> {
     let rest = content.trim_start().strip_prefix("<USER_REQUEST>")?;
-    clean(rest.split_once("</USER_REQUEST>")?.0)
+    prompt(rest.split_once("</USER_REQUEST>")?.0)
 }
 
 /// The first local folder in a JSON list of workspace URIs.
@@ -141,7 +148,12 @@ fn folder(uris: &str) -> Option<String> {
             .or_else(|| uri.strip_prefix("file://"))?;
         let decoded = percent_decode_str(rest).decode_utf8().ok()?;
         let path = strip_windows_uri_slash(&decoded);
-        Path::new(path).is_absolute().then(|| path.to_owned())
+        let path = if cfg!(windows) {
+            Cow::Owned(path.replace('/', "\\"))
+        } else {
+            Cow::Borrowed(path)
+        };
+        Path::new(&*path).is_absolute().then(|| path.into_owned())
     })
 }
 
@@ -188,7 +200,7 @@ mod tests {
     fn steps() {
         let user = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-01-02T03:04:05Z","content":"<USER_REQUEST>\nfix checkout\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nopen files\n</ADDITIONAL_METADATA>"}"#;
         assert_eq!(msg(user), Some((Role::User, "fix checkout".into())));
-        let settings = r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_SETTINGS_CHANGE>mode</USER_SETTINGS_CHANGE>"}"#;
+        let settings = r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","model":"should-ignore","content":"<USER_SETTINGS_CHANGE>mode</USER_SETTINGS_CHANGE>"}"#;
         assert!(Agy.line(settings.as_bytes()).is_none());
         let reply = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Patched the cart.","model":"gemini-4"}"#;
         assert_eq!(
@@ -208,22 +220,51 @@ mod tests {
         };
         assert_eq!(m.model.as_deref(), Some("claude-opus-4-6"));
         assert_eq!(Agy.model_label("claude-opus-4-6"), "opus 4.6");
+
+        // Huge tool payloads with type anywhere (start, sandwiched, tail) or whitespace work.
+        let pad = "a".repeat(8192);
+        let huge_tail = format!(
+            r#"{{"content":"{pad}","model":"gemini-4","source":"MODEL","step_index":7,"type": "PLANNER_RESPONSE"}}"#
+        );
+        assert_eq!(msg(&huge_tail), Some((Role::Assistant, pad.clone())));
+        let huge_sandwiched = format!(
+            r#"{{"content":"{pad}","type":"PLANNER_RESPONSE","source":"MODEL","extra":"{pad}"}}"#
+        );
+        assert_eq!(msg(&huge_sandwiched), Some((Role::Assistant, pad.clone())));
+        let huge_noise = format!(
+            r#"{{"step_index":8,"source":"MODEL","type":"GENERIC","meta":{{"type":"USER_INPUT"}},"content":"{pad}"}}"#
+        );
+        assert!(Agy.line(huge_noise.as_bytes()).is_none());
     }
 
     #[test]
     fn workspace_folders() {
-        assert_eq!(
-            folder(r#"["file:///home/a/my%20shop"]"#).as_deref(),
-            Some("/home/a/my shop")
-        );
-        assert_eq!(
-            folder(r#"["file://localhost/home/a/shop"]"#).as_deref(),
-            Some("/home/a/shop")
-        );
-        assert_eq!(
-            folder(r#"["https://example.com/x", "file:///home/a/x"]"#).as_deref(),
-            Some("/home/a/x")
-        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                folder(r#"["file:///home/a/my%20shop"]"#).as_deref(),
+                Some("/home/a/my shop")
+            );
+            assert_eq!(
+                folder(r#"["file://localhost/home/a/shop"]"#).as_deref(),
+                Some("/home/a/shop")
+            );
+            assert_eq!(
+                folder(r#"["https://example.com/x", "file:///home/a/x"]"#).as_deref(),
+                Some("/home/a/x")
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                folder(r#"["file:///C:/Users/a/my%20shop"]"#).as_deref(),
+                Some(r"C:\Users\a\my shop")
+            );
+            assert_eq!(
+                folder(r#"["file://localhost/C:/Users/a/shop"]"#).as_deref(),
+                Some(r"C:\Users\a\shop")
+            );
+        }
         assert_eq!(folder("[]"), None);
         assert_eq!(folder(r#"["file://relative"]"#), None);
     }

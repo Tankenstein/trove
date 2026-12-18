@@ -9,8 +9,21 @@ use std::path::Path;
 use common::{Home, append, messages, set_age, titles, write_lines};
 use rusqlite::{Connection, params};
 use serde_json::json;
-use trove::shell::Quoting;
+use trove::shell::{Quoting, quote};
 use trove::{resume, search};
+
+fn cd(dir: &str) -> String {
+    format!("cd {}", quote(dir, Quoting::Posix))
+}
+
+fn file_uri(path: &str) -> String {
+    let encoded = path.replace('\\', "/").replace(' ', "%20");
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
 
 fn resume_command(conn: &Connection, title: &str) -> String {
     let s = search::load(conn)
@@ -56,7 +69,11 @@ fn pi() {
     // Pi resumes by file, which works from anywhere.
     assert_eq!(
         resume_command(&conn, "Login double submit"),
-        format!("cd {shop} && pi --session {}", path.display())
+        format!(
+            "{} && pi --session {}",
+            cd(&shop),
+            quote(&path.display().to_string(), Quoting::Posix)
+        )
     );
 
     append(&path, &[json!({"type": "message", "id": "e5", "message": {"role": "user", "content": "now add a test"}}).to_string()]);
@@ -114,7 +131,7 @@ fn copilot() {
     );
     assert_eq!(
         resume_command(&conn, "Checkout speed"),
-        format!("cd {app} && copilot --resume={id}")
+        format!("{} && copilot --resume={id}", cd(&app))
     );
 
     // Updating workspace.yaml alone (without touching events.jsonl) updates title and folder.
@@ -128,7 +145,21 @@ fn copilot() {
     assert_eq!(titles(&conn, "renamed"), ["Renamed checkout"]);
     assert_eq!(
         resume_command(&conn, "Renamed checkout"),
-        format!("cd {app_v2} && copilot --resume={id}")
+        format!("{} && copilot --resume={id}", cd(&app_v2))
+    );
+
+    // Appending a new message while workspace.yaml is unchanged must NOT revert cwd to app v1.
+    append(
+        &dir.join("events.jsonl"),
+        &[json!({"type": "user.message", "id": "e", "parentId": "d",
+                   "data": {"content": "verify cache hit rate"}})
+        .to_string()],
+    );
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, "hit rate"), ["Renamed checkout"]);
+    assert_eq!(
+        resume_command(&conn, "Renamed checkout"),
+        format!("{} && copilot --resume={id}", cd(&app_v2))
     );
 }
 
@@ -180,7 +211,7 @@ fn gemini() {
     assert_eq!(search::load(&conn).unwrap().len(), 1);
     assert_eq!(
         resume_command(&conn, "CI build failure"),
-        format!("cd {shop} && gemini --resume {id}")
+        format!("{} && gemini --resume {id}", cd(&shop))
     );
 }
 
@@ -222,7 +253,7 @@ fn agy() {
              parent_conversation_id TEXT)",
     )
     .unwrap();
-    let uris = json!([format!("file://{}", shop.replace(' ', "%20"))]).to_string();
+    let uris = json!([file_uri(&shop)]).to_string();
     db.execute(
         "INSERT INTO conversation_summaries VALUES (?1, 'Double charges', ?2, ''), (?3, '', ?2, ?1)",
         params![id, uris, subagent],
@@ -274,7 +305,7 @@ fn agy() {
     );
     assert_eq!(
         resume_command(&conn, "Double charges"),
-        format!("cd '{shop}' && agy --conversation {id}")
+        format!("{} && agy --conversation {id}", cd(&shop))
     );
 
     db.execute(
@@ -287,7 +318,23 @@ fn agy() {
     assert_eq!(titles(&conn, "refunds"), ["Idempotent charges"]);
     assert_eq!(
         resume_command(&conn, "Idempotent charges"),
-        format!("cd '{shop}' && agy --conversation {id}")
+        format!("{} && agy --conversation {id}", cd(&shop))
+    );
+
+    // Rewriting the transcript in place without touching conversation_summaries.db still
+    // preserves the summary's title, cwd, and hidden subagent filtering.
+    write_lines(
+        &path,
+        &[
+            user("rewound checkout question"),
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": "gemini-4", "content": "Rewound answer."}).to_string(),
+        ],
+    );
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, "rewound"), ["Idempotent charges"]);
+    assert_eq!(
+        resume_command(&conn, "Idempotent charges"),
+        format!("{} && agy --conversation {id}", cd(&shop))
     );
 
     drop(db);
@@ -295,7 +342,52 @@ fn agy() {
     write_lines(&transcript(&common::id(3)), &[user("a newer chat")]);
     let conn = home.refresh();
     assert_eq!(titles(&conn, "newer"), ["a newer chat"]);
-    assert_eq!(titles(&conn, "refunds"), ["Idempotent charges"]);
+    assert_eq!(titles(&conn, "rewound"), ["Idempotent charges"]);
+}
+
+#[test]
+fn unreadable_summary_db_is_retried_when_readable() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let root = home.path().join(".gemini/antigravity-cli");
+    let id = common::id(10);
+    let path = root
+        .join("brain")
+        .join(&id)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    write_lines(
+        &path,
+        &[
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                   "content": "<USER_REQUEST>\ninitial prompt\n</USER_REQUEST>"})
+            .to_string(),
+        ],
+    );
+    let db_path = root.join("conversation_summaries.db");
+    fs::write(&db_path, "not a sqlite database").unwrap();
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, "initial"), ["initial prompt"]);
+
+    // Replacing the unreadable file with a real DB applies its title and folder on next refresh.
+    fs::remove_file(&db_path).unwrap();
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,
+             title TEXT, workspace_uris TEXT, parent_conversation_id TEXT);",
+    )
+    .unwrap();
+    let uris = json!([file_uri(&shop)]).to_string();
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, 'Recovered title', ?2, '')",
+        params![id, uris],
+    )
+    .unwrap();
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, "initial"), ["Recovered title"]);
+    assert_eq!(
+        resume_command(&conn, "Recovered title"),
+        format!("{} && agy --conversation {id}", cd(&shop))
+    );
 }
 
 /// An OpenCode database with the tables and columns trove reads.
@@ -388,8 +480,8 @@ fn opencode() {
         "assistant",
         &[
             json!({"type": "reasoning", "text": "thinking about buckets"}),
-            json!({"type": "tool", "tool": "edit"}),
-            json!({"type": "text", "text": "Added a token bucket."}),
+            json!({"type": "tool", "tool": "edit", "output": {"pad1": "x".repeat(4096), "type": "text", "text": "nested decoy", "pad2": "y".repeat(4096)}}),
+            json!({"meta1": "a".repeat(3000), "type": "text", "text": "Added a token bucket.", "meta2": "b".repeat(3000)}),
         ],
     );
     opencode_message(
@@ -438,6 +530,27 @@ fn opencode() {
         &[json!({"type": "text", "text": "an old question"})],
     );
 
+    // Empty parent_id is not a subagent, and time_archived = 0 is not archived.
+    conn.execute(
+        "INSERT INTO session(id, parent_id, directory, title, model, time_created, time_updated, time_archived)
+         VALUES ('ses_zero', '', ?1, 'Empty parent chat', ?2, 1767323045000, 1767323050000, 0)",
+        params![api, r#"{"id":"claude-opus-5"}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO event_sequence(aggregate_id, seq) VALUES ('ses_zero', 1)",
+        [],
+    )
+    .unwrap();
+    opencode_message(
+        &conn,
+        "ses_zero",
+        "msg_z",
+        1767323049500,
+        "user",
+        &[json!({"type": "text", "text": "visible zero archived"})],
+    );
+
     let index = home.refresh();
     assert_eq!(titles(&index, "bucket"), ["Rate limiter"]);
     assert_eq!(
@@ -452,6 +565,8 @@ fn opencode() {
         "subagent sessions are hidden"
     );
     let all = search::load(&index).unwrap();
+    let zero = all.iter().find(|s| s.sid == "ses_zero").unwrap();
+    assert!(!zero.archived);
     let old = all.iter().find(|s| s.sid == "ses_3").unwrap();
     assert_eq!(
         (old.title.as_str(), old.archived, old.model.as_str()),
@@ -464,7 +579,7 @@ fn opencode() {
     );
     assert_eq!(
         resume_command(&index, "Rate limiter"),
-        format!("cd {api} && opencode --session ses_1")
+        format!("{} && opencode --session ses_1", cd(&api))
     );
 
     // A reply arrives: the chat's events move on, and it's read again.

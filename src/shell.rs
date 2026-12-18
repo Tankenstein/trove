@@ -66,9 +66,11 @@ impl Quoting {
 }
 
 pub fn quote(s: &str, q: Quoting) -> String {
-    // `=` is only special at the start of a word (zsh's `=cmd`).
+    // Allow at most one `=` (after index 0, e.g. `--resume=id`): a leading `=` triggers zsh's
+    // `=cmd`, and a second `=` after `=` or `:` triggers `=cmd` under `MAGIC_EQUAL_SUBST`.
+    let single_eq = s.bytes().filter(|&b| b == b'=').count() <= 1;
     let safe = |(i, b): (usize, u8)| {
-        b.is_ascii_alphanumeric() || b"-_./@%+:,".contains(&b) || b == b'=' && i > 0
+        b.is_ascii_alphanumeric() || b"-_./@%+:,".contains(&b) || (b == b'=' && i > 0 && single_eq)
     };
     if !s.is_empty() && s.bytes().enumerate().all(safe) {
         return s.to_owned();
@@ -118,7 +120,10 @@ impl Setup {
                 (dir.join("hook.bash"), Some(home.join(".bash_profile")))
             }
             Shell::Bash => (dir.join("hook.bash"), Some(home.join(".bashrc"))),
-            Shell::Fish => (config.join("fish/functions/trove.fish"), None),
+            Shell::Fish => (
+                config.join("fish").join("functions").join("trove.fish"),
+                None,
+            ),
         };
         Some(Setup {
             shell,
@@ -240,6 +245,8 @@ mod tests {
         assert_eq!(quote("", Posix), "''");
         assert_eq!(quote("--resume=3f2a", Posix), "--resume=3f2a");
         assert_eq!(quote("=ls", Posix), "'=ls'");
+        assert_eq!(quote("/tmp/foo==ls", Posix), "'/tmp/foo==ls'");
+        assert_eq!(quote("/tmp/a=b:=ls", Posix), "'/tmp/a=b:=ls'");
         assert_eq!(quote("/a/it's", Fish), r"'/a/it\'s'");
         assert_eq!(quote(r"/a/b\c", Fish), r"'/a/b\\c'");
         assert_eq!(quote(r"/a\'; touch x; '", Fish), r"'/a\\\'; touch x; \''");

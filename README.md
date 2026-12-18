@@ -150,12 +150,12 @@ another agent, add a module next to the others in `src/agents/`, implement the t
 it in `AGENTS`. Discovery, the index, search and the picker pick it up from there.
 
 `Agent` says where the chats are and how to resume one; its `format` says how to read them.
-Most agents keep each chat in an append-only file of JSON lines: implement `Lines`, with `line`
-to read one line and `start_header` for what the first line says about the whole chat. An agent
-that keeps all its chats in a database implements `Database` instead, with `versions` and `read`
-(see `opencode.rs`). If titles, folders or hidden flags live in sidecar files or databases outside
-the chat files, implement `summary_files` and `summaries` on `Agent` so updates are picked up even
-when chat files haven't changed.
+Most agents keep each chat in a file of JSON lines: implement `Lines`, with `session_id` and
+`line` (plus optional `start_header` and `resolve_cwd` when session metadata comes from the file).
+An agent that keeps all its chats in a database implements `Database` instead, with `versions` and
+`read` (see `opencode.rs`). If titles, folders or hidden flags live in sidecar files or databases
+outside the chat files, implement `summary_files` and `summaries` on `Agent` so updates are picked
+up even when chat files haven't changed.
 
 ## License
 

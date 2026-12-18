@@ -1,8 +1,10 @@
+use std::borrow::Cow;
+
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthChar;
 
-use crate::display::one_line;
+use crate::display::{is_unsafe_char, one_line};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Look {
@@ -13,6 +15,31 @@ pub struct Look {
 
 pub type Chars = Vec<(char, Look)>;
 
+/// Pre-folded, guaranteed non-empty search tokens for highlighting and excerpting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Folded(Vec<Vec<char>>);
+
+impl Folded {
+    pub fn new(tokens: &[String]) -> Self {
+        Folded(
+            tokens
+                .iter()
+                .map(|t| {
+                    t.chars()
+                        .filter(|&c| !is_combining(c))
+                        .map(fold_char)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|t| !t.is_empty())
+                .collect(),
+        )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 const ELLIPSIS: (char, Look) = (
     '…',
     Look {
@@ -22,19 +49,22 @@ const ELLIPSIS: (char, Look) = (
     },
 );
 
-pub fn marked(text: &str, tokens: &[String]) -> Chars {
+pub fn marked(text: &str, tokens: &Folded) -> Chars {
     let mut chars = one_line(text)
         .chars()
         .map(|c| (c, Look::default()))
         .collect();
-    let folded = fold_tokens(tokens);
-    mark_folded(&mut chars, &folded);
+    mark_folded(&mut chars, tokens);
     chars
 }
 
 /// Lowercases and folds common Latin diacritics so highlighting and excerpts match FTS5's
 /// `unicode61 remove_diacritics 2`.
+#[inline]
 fn fold_char(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
     let c = c.to_lowercase().next().unwrap_or(c);
     match c {
         'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
@@ -60,77 +90,98 @@ fn fold_char(c: char) -> char {
     }
 }
 
-fn is_combining(c: char) -> bool {
-    ('\u{0300}'..='\u{036f}').contains(&c)
+#[inline]
+pub fn is_combining(c: char) -> bool {
+    !c.is_ascii() && ('\u{0300}'..='\u{036f}').contains(&c)
 }
 
-fn fold_tokens(tokens: &[String]) -> Vec<Vec<char>> {
-    tokens
-        .iter()
-        .map(|t| {
-            t.chars()
-                .filter(|&c| !is_combining(c))
-                .map(fold_char)
-                .collect::<Vec<_>>()
-        })
-        .filter(|t| !t.is_empty())
-        .collect()
-}
-
-fn fold_chars(chars: impl Iterator<Item = char>) -> (Vec<char>, Vec<usize>) {
-    let mut folded = Vec::new();
-    let mut map = Vec::new();
-    for (i, c) in chars.enumerate() {
-        if !is_combining(c) {
-            folded.push(fold_char(c));
-            map.push(i);
-        }
-    }
-    (folded, map)
-}
-
-/// Index in `chars` of the first word-prefix match for any token.
-pub fn first_match(chars: &[char], tokens: &[String]) -> Option<usize> {
-    let tokens = fold_tokens(tokens);
+/// Byte offset in `text` of the first word-prefix match for any folded token.
+pub fn first_match_byte(text: &str, tokens: &Folded) -> Option<usize> {
     if tokens.is_empty() {
         return None;
     }
-    let (folded, map) = fold_chars(chars.iter().copied());
-    (0..folded.len())
-        .find(|&i| {
-            (i == 0 || !folded[i - 1].is_alphanumeric())
-                && tokens.iter().any(|t| folded[i..].starts_with(t))
-        })
-        .map(|i| map[i])
+    let mut prev_alnum = false;
+    for (byte_idx, c) in text.char_indices() {
+        if is_combining(c) {
+            continue;
+        }
+        let fc = fold_char(c);
+        if !prev_alnum && tokens.0.iter().any(|t| matches_at(text, byte_idx, fc, t)) {
+            return Some(byte_idx);
+        }
+        prev_alnum = fc.is_alphanumeric();
+    }
+    None
 }
 
-fn mark_folded(chars: &mut Chars, tokens: &[Vec<char>]) {
+fn matches_at(text: &str, start: usize, first: char, token: &[char]) -> bool {
+    if token.first() != Some(&first) {
+        return false;
+    }
+    if token.len() == 1 {
+        return true;
+    }
+    let c_len = text[start..].chars().next().map_or(0, char::len_utf8);
+    let mut rest = text[start + c_len..]
+        .chars()
+        .filter(|&c| !is_combining(c))
+        .map(fold_char);
+    token[1..].iter().all(|&want| rest.next() == Some(want))
+}
+
+fn mark_folded(chars: &mut Chars, tokens: &Folded) {
     if tokens.is_empty() {
         return;
     }
-    let (folded, map) = fold_chars(chars.iter().map(|(c, _)| *c));
-    for t in tokens {
-        for i in 0..folded.len() {
-            if (i == 0 || !folded[i - 1].is_alphanumeric()) && folded[i..].starts_with(t) {
-                let start = map[i];
-                let mut end = map[i + t.len() - 1] + 1;
-                while end < chars.len() && is_combining(chars[end].0) {
-                    end += 1;
+    let mut prev_alnum = false;
+    for i in 0..chars.len() {
+        let c = chars[i].0;
+        if is_combining(c) {
+            continue;
+        }
+        let fc = fold_char(c);
+        if !prev_alnum {
+            let mut max_end = 0;
+            for t in &tokens.0 {
+                if t.first() != Some(&fc) {
+                    continue;
                 }
-                chars[start..end]
-                    .iter_mut()
-                    .for_each(|(_, look)| look.matched = true);
+                if let Some(end) = match_chars_end(chars, i, t) {
+                    max_end = max_end.max(end);
+                }
+            }
+            if max_end > i {
+                for (_, look) in &mut chars[i..max_end] {
+                    look.matched = true;
+                }
             }
         }
+        prev_alnum = fc.is_alphanumeric();
     }
 }
 
-pub fn markdown(text: &str, tokens: &[String], width: usize, max_lines: usize) -> Vec<Chars> {
+fn match_chars_end(chars: &[(char, Look)], start: usize, token: &[char]) -> Option<usize> {
+    let mut idx = start + 1;
+    for &want in &token[1..] {
+        while idx < chars.len() && is_combining(chars[idx].0) {
+            idx += 1;
+        }
+        if idx >= chars.len() || fold_char(chars[idx].0) != want {
+            return None;
+        }
+        idx += 1;
+    }
+    while idx < chars.len() && is_combining(chars[idx].0) {
+        idx += 1;
+    }
+    Some(idx)
+}
+
+pub fn markdown(text: &str, tokens: &Folded, width: usize, max_lines: usize) -> Vec<Chars> {
     let mut out = Vec::new();
     if max_lines == 0 {
         return out;
     }
-    let tokens = fold_tokens(tokens);
     let mut in_code = false;
     for raw in text.lines() {
         let line = sanitize_line(raw);
@@ -160,9 +211,10 @@ pub fn markdown(text: &str, tokens: &[String], width: usize, max_lines: usize) -
             }
             (format!("{nesting}{marker}"), chars)
         };
-        mark_folded(&mut chars, &tokens);
+        mark_folded(&mut chars, tokens);
         let indent = prefix.chars().count();
-        for (i, part) in wrap(&chars, width.saturating_sub(indent).max(8))
+        let remaining = max_lines - out.len();
+        for (i, part) in wrap_limit(&chars, width.saturating_sub(indent).max(8), remaining)
             .into_iter()
             .enumerate()
         {
@@ -182,16 +234,21 @@ pub fn markdown(text: &str, tokens: &[String], width: usize, max_lines: usize) -
     out
 }
 
-fn sanitize_line(raw: &str) -> String {
+fn sanitize_line(raw: &str) -> Cow<'_, str> {
+    if !raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && (raw.is_ascii() || !raw.chars().any(is_unsafe_char))
+    {
+        return Cow::Borrowed(raw);
+    }
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
         match c {
             '\t' => out.push_str("    "),
-            c if c.is_control() => out.push('?'),
+            c if is_unsafe_char(c) => out.push('?'),
             c => out.push(c),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn block(line: &str) -> (String, &str, bool) {
@@ -289,14 +346,20 @@ pub fn cut_str(s: &str, width: usize) -> String {
     cut(&chars, width).into_iter().map(|(c, _)| c).collect()
 }
 
-pub fn wrap(chars: &[(char, Look)], width: usize) -> Vec<Chars> {
+fn wrap_limit(chars: &[(char, Look)], width: usize, max_lines: usize) -> Vec<Chars> {
     let mut lines = Vec::new();
+    if max_lines == 0 {
+        return lines;
+    }
     let mut line = Chars::new();
     let mut line_width = 0;
     for word in chars.split(|&(c, _)| c == ' ') {
         let word_width = self::width(word);
         if line_width > 0 && line_width + 1 + word_width > width {
             lines.push(std::mem::take(&mut line));
+            if lines.len() >= max_lines {
+                return lines;
+            }
             line_width = 0;
         }
         if line_width > 0 {
@@ -305,8 +368,11 @@ pub fn wrap(chars: &[(char, Look)], width: usize) -> Vec<Chars> {
         }
         for &(c, look) in word {
             let cw = c.width().unwrap_or(0);
-            if line_width + cw > width {
+            if line_width > 0 && line_width + cw > width {
                 lines.push(std::mem::take(&mut line));
+                if lines.len() >= max_lines {
+                    return lines;
+                }
                 line_width = 0;
             }
             line.push((c, look));
@@ -364,7 +430,7 @@ mod tests {
     }
 
     fn lines(text: &str, width: usize) -> Vec<String> {
-        markdown(text, &[], width, usize::MAX)
+        markdown(text, &Folded::default(), width, usize::MAX)
             .iter()
             .map(|l| plain(l))
             .collect()
@@ -372,16 +438,25 @@ mod tests {
 
     #[test]
     fn marks_word_prefixes() {
-        let m = marked("Fix Stripe webhook", &["stri".into(), "hook".into()]);
+        let m = marked(
+            "Fix Stripe webhook",
+            &Folded::new(&["stri".into(), "hook".into()]),
+        );
         let hit: String = m
             .iter()
             .filter(|(_, l)| l.matched)
             .map(|(c, _)| c)
             .collect();
         assert_eq!(hit, "Stri");
-        assert_eq!(plain(&marked("  two\n lines ", &[])), "two lines");
+        assert_eq!(
+            plain(&marked("  two\n lines ", &Folded::default())),
+            "two lines"
+        );
 
-        let accented = marked("Visit café and cafe\u{0301}", &["cafe".into()]);
+        let accented = marked(
+            "Visit café and cafe\u{0301}",
+            &Folded::new(&["cafe".into()]),
+        );
         let hit: String = accented
             .iter()
             .filter(|(_, l)| l.matched)
@@ -392,30 +467,44 @@ mod tests {
 
     #[test]
     fn cutting() {
+        let none = Folded::default();
         assert_eq!(cut_str("hello", 10), "hello");
         assert_eq!(cut_str("hello world", 6), "hello…");
         assert_eq!(cut_str("日本語テキスト", 7), "日本語…");
-        assert_eq!(plain(&continued(&marked("done", &[]), 10)), "done…");
-        assert_eq!(plain(&continued(&marked("already…", &[]), 10)), "already…");
+        assert_eq!(plain(&continued(&marked("done", &none), 10)), "done…");
         assert_eq!(
-            plain(&continued(&marked("0123456789", &[]), 10)),
+            plain(&continued(&marked("already…", &none), 10)),
+            "already…"
+        );
+        assert_eq!(
+            plain(&continued(&marked("0123456789", &none), 10)),
             "012345678…"
         );
     }
 
     #[test]
     fn wrapping() {
-        let text = marked("the quick brown fox jumps over the lazy dog", &[]);
-        let lines: Vec<String> = wrap(&text, 10).iter().map(|l| plain(l)).collect();
+        let none = Folded::default();
+        let text = marked("the quick brown fox jumps over the lazy dog", &none);
+        let lines: Vec<String> = wrap_limit(&text, 10, usize::MAX)
+            .iter()
+            .map(|l| plain(l))
+            .collect();
         assert_eq!(
             lines,
             ["the quick", "brown fox", "jumps over", "the lazy", "dog"]
         );
-        let long: Vec<String> = wrap(&marked("abcdefghijkl", &[]), 5)
+        let long: Vec<String> = wrap_limit(&marked("abcdefghijkl", &none), 5, usize::MAX)
             .iter()
             .map(|l| plain(l))
             .collect();
         assert_eq!(long, ["abcde", "fghij", "kl"]);
+        // Wide CJK chars in a narrow width don't emit a spurious leading empty line.
+        let wide: Vec<String> = wrap_limit(&marked("日本", &none), 1, 1)
+            .iter()
+            .map(|l| plain(l))
+            .collect();
+        assert_eq!(wide, ["日"]);
     }
 
     #[test]
@@ -464,7 +553,7 @@ mod tests {
 
     #[test]
     fn markdown_sanitizes_control_chars_and_stops_at_max_lines() {
-        let lines: Vec<String> = markdown("a\x1b[31mred\x07\nb\nc\nd", &[], 30, 2)
+        let lines: Vec<String> = markdown("a\x1b[31mred\x07\nb\nc\nd", &Folded::default(), 30, 2)
             .iter()
             .map(|l| plain(l))
             .collect();

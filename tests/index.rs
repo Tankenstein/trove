@@ -56,12 +56,15 @@ fn finds_chats_in_every_store() {
         &id(7),
         &codex::session(&id(7), &shop, "archived codex chat", "ok"),
     );
-    fs::create_dir_all(home.path().join(".codex-shared")).unwrap();
-    std::os::unix::fs::symlink(
-        home.path().join(".codex/sessions"),
-        home.path().join(".codex-shared/sessions"),
-    )
-    .unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(home.path().join(".codex-shared")).unwrap();
+        std::os::unix::fs::symlink(
+            home.path().join(".codex/sessions"),
+            home.path().join(".codex-shared/sessions"),
+        )
+        .unwrap();
+    }
 
     let env = home
         .env()
@@ -399,7 +402,11 @@ fn resumes_from_the_launch_directory() {
     assert_eq!(s.cwd, shop);
     assert_eq!(
         trove::resume::command(s, trove::shell::Quoting::Posix),
-        format!("cd {shop} && claude --resume {}", id(1))
+        format!(
+            "cd {} && claude --resume {}",
+            trove::shell::quote(&shop, trove::shell::Quoting::Posix),
+            id(1)
+        )
     );
 }
 
@@ -902,19 +909,87 @@ fn pure_punctuation_queries_match_nothing() {
 fn diacritic_queries_match_and_center_excerpts() {
     let home = Home::new();
     let shop = home.project("shop");
-    let body = format!("{} café menu pricing", "filler words ".repeat(20));
+    let body = format!(
+        "{} café menu and résumé pricing",
+        "filler words ".repeat(20)
+    );
     home.claude(".claude", &shop, &id(1), &[claude::user(&body, &shop)]);
     let conn = home.refresh();
     let sessions = search::load(&conn).unwrap();
-    let q = search::query(&conn, "cafe").unwrap();
-    let hits = search::search(&conn, &sessions, &q, Path::new("/"), common::now()).unwrap();
-    assert_eq!(hits.len(), 1);
-    let snippet = search::snippet(&conn, &q, hits[0].rows[0])
-        .unwrap()
-        .unwrap();
-    assert!(snippet.text.contains("café"), "{}", snippet.text);
+    for query in ["cafe", "cafe\u{0301}", "re\u{0301}sume\u{0301}"] {
+        let q = search::query(&conn, query).unwrap();
+        let hits = search::search(&conn, &sessions, &q, Path::new("/"), common::now()).unwrap();
+        assert_eq!(hits.len(), 1, "query {query:?}");
+        let snippet = search::snippet(&conn, &q, hits[0].rows[0])
+            .unwrap()
+            .unwrap();
+        assert!(
+            snippet.text.contains("café") || snippet.text.contains("résumé"),
+            "{}",
+            snippet.text
+        );
+    }
 }
 
+#[test]
+fn adjacent_matches_keep_centered_excerpts_in_preview() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let filler = "padding words ".repeat(200);
+    let u = format!("{filler} needle_alpha tail");
+    let a = format!("{filler} needle_alpha reply");
+    home.claude(
+        ".claude",
+        &shop,
+        &id(1),
+        &[claude::user(&u, &shop), claude::assistant(&a, &shop)],
+    );
+    let conn = home.refresh();
+    let sessions = search::load(&conn).unwrap();
+    let q = search::query(&conn, "needle_alpha").unwrap();
+    let hits = search::search(&conn, &sessions, &q, Path::new("/"), common::now()).unwrap();
+    assert_eq!(hits[0].rows.len(), 2);
+    let excerpts = search::preview(&conn, &q, sessions[hits[0].idx].id, &hits[0].rows).unwrap();
+    for &row in &hits[0].rows {
+        let ex = excerpts.iter().find(|e| e.row == row).unwrap();
+        assert!(
+            ex.text.contains("needle_alpha"),
+            "adjacent match clobbered excerpt: {}",
+            ex.text
+        );
+    }
+}
+
+#[test]
+fn stale_title_leaves_fts_and_zero_user_chat_appears_later() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let path = home.claude(
+        ".claude",
+        &shop,
+        &id(1),
+        &[claude::assistant("system warmup before any prompt", &shop)],
+    );
+    let conn = home.refresh();
+    assert!(search::load(&conn).unwrap().is_empty());
+
+    append(
+        &path,
+        &[
+            claude::user("first real prompt", &shop),
+            claude::custom_title("OldName"),
+        ],
+    );
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, "OldName"), ["OldName"]);
+
+    append(&path, &[claude::custom_title("NewName")]);
+    let conn = home.refresh();
+    assert!(titles(&conn, "OldName").is_empty());
+    assert_eq!(titles(&conn, "NewName"), ["NewName"]);
+}
+
+#[cfg(unix)]
 #[test]
 fn symlinked_chat_files_are_not_double_indexed() {
     let home = Home::new();
@@ -934,4 +1009,232 @@ fn symlinked_chat_files_are_not_double_indexed() {
         })
         .unwrap();
     assert_eq!(fts_msgs, 1);
+}
+
+#[test]
+fn open_read_fast_path_and_fallbacks() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let db = home.db();
+    // Missing DB returns None without creating the file.
+    assert!(index::open_read(&db).unwrap().is_none());
+    assert!(!db.exists());
+
+    home.claude(
+        ".claude",
+        &shop,
+        &id(1),
+        &[claude::user("hello world", &shop)],
+    );
+    drop(home.refresh());
+
+    // Healthy, up-to-date DB opens read-only and serves queries.
+    let ro = index::open_read(&db)
+        .unwrap()
+        .expect("expected fast read open");
+    assert_eq!(titles(&ro, "hello"), ["hello world"]);
+    assert!(
+        ro.execute("DELETE FROM sessions", []).is_err(),
+        "open_read should enforce query_only"
+    );
+    drop(ro);
+
+    // Outdated schema version returns None so caller falls back to full open/migration.
+    let rw = index::open(&db).unwrap();
+    rw.execute("UPDATE meta SET v = 'old' WHERE k = 'version'", [])
+        .unwrap();
+    drop(rw);
+    assert!(index::open_read(&db).unwrap().is_none());
+
+    // Corrupt file returns None so caller falls back to recovery.
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+    fs::write(&db, b"not a sqlite db").unwrap();
+    assert!(index::open_read(&db).unwrap().is_none());
+}
+
+#[test]
+fn interactive_refresh_two_phase_and_cancel_recovery() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let filler = "x".repeat(128 * 1024);
+    let lines = vec![
+        claude::user("opening question at head", &shop),
+        claude::tool_result(&filler, &shop),
+        claude::user("middle_needle_only inside body", &shop),
+        claude::tool_result(&filler, &shop),
+        claude::user("closing question at tail", &shop),
+        claude::custom_title("Final Quick Title"),
+    ];
+    home.claude(".claude", &shop, &id(1), &lines);
+
+    // 1. Cancel immediately after Phase 1 commits: placeholder must be visible & searchable by title,
+    //    and a subsequent refresh must cleanly upgrade it to the full body with no duplicates.
+    let db = home.db();
+    let conn = index::open(&db).unwrap();
+    let ro = index::open_read(&db).unwrap().unwrap();
+    let progress = Progress::default();
+    let mut commits = 0usize;
+    let mut saw_placeholder = false;
+    index::refresh_interactive(&conn, &db, &home.env(), &progress, &mut || {
+        commits += 1;
+        if commits == 1 {
+            let loaded = search::load(&ro).unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].title, "Final Quick Title");
+            assert_eq!(loaded[0].last_prompt, "closing question at tail");
+            assert_eq!(loaded[0].messages, 0);
+            assert_eq!(titles(&ro, "Final Quick"), ["Final Quick Title"]);
+            assert!(titles(&ro, "middle_needle_only").is_empty());
+            saw_placeholder = true;
+            progress.cancel();
+        }
+    })
+    .unwrap();
+    assert!(saw_placeholder, "expected Phase 1 commit before Phase 2");
+    assert_eq!(commits, 1);
+
+    // 2. Subsequent interactive refresh upgrades the placeholder in place to full body.
+    let mut commits2 = 0usize;
+    index::refresh_interactive(&conn, &db, &home.env(), &Progress::default(), &mut || {
+        commits2 += 1;
+    })
+    .unwrap();
+    assert!(commits2 >= 1);
+    let loaded = search::load(&ro).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].title, "Final Quick Title");
+    assert_eq!(loaded[0].messages, 3);
+    assert_eq!(titles(&ro, "middle_needle_only"), ["Final Quick Title"]);
+    assert_eq!(
+        messages(&ro, "Final Quick Title"),
+        [
+            "opening question at head",
+            "middle_needle_only inside body",
+            "closing question at tail",
+        ]
+    );
+}
+
+#[test]
+fn interactive_refresh_handles_straddling_lines_untitled_and_huge_hidden_headers() {
+    let home = Home::new();
+    let shop = home.project("shop");
+
+    // 1. Untitled >256 KiB chat: must be searchable by its displayed first_prompt in Phase 1.
+    let big_filler = "x".repeat(140 * 1024);
+    home.claude(
+        ".claude",
+        &shop,
+        &id(1),
+        &[
+            claude::user("untitled_head_needle prompt", &shop),
+            claude::tool_result(&big_filler, &shop),
+            claude::user("middle_only_token", &shop),
+            claude::tool_result(&big_filler, &shop),
+            claude::user("untitled_tail_needle prompt", &shop),
+        ],
+    );
+
+    // 2. 64–128 KiB file with a user prompt + title straddling byte 65536 (QUICK_HEAD boundary).
+    let pad63k = "p".repeat(63 * 1024);
+    let pad20k = "q".repeat(20 * 1024);
+    home.claude(
+        ".claude",
+        &shop,
+        &id(2),
+        &[
+            claude::tool_result(&pad63k, &shop),
+            claude::user(
+                &format!("straddle_boundary_prompt {}", "s".repeat(4096)),
+                &shop,
+            ),
+            claude::tool_result(&pad20k, &shop),
+        ],
+    );
+
+    // 3. Codex hidden subagent whose line 1 (`session_meta`) exceeds 64 KiB: Phase 1 must NOT
+    //    leak it as a visible placeholder, and Phase 2 must keep it hidden.
+    let huge_meta = serde_json::json!({
+        "timestamp": "2026-09-01T10:00:00.000Z",
+        "type": "session_meta",
+        "payload": {
+            "id": id(3),
+            "cwd": shop,
+            "source": {"subagent": {"other": "guardian"}},
+            "base_instructions": {"text": "i".repeat(70 * 1024)},
+        },
+    })
+    .to_string();
+    let mut hidden_lines = vec![huge_meta];
+    hidden_lines.extend(codex::user("secret_subagent_tail_prompt"));
+    home.codex(".codex", &id(3), &hidden_lines);
+
+    let db = home.db();
+    let conn = index::open(&db).unwrap();
+    let ro = index::open_read(&db).unwrap().unwrap();
+    let progress = Progress::default();
+    let mut saw_phase1 = false;
+    index::refresh_interactive(&conn, &db, &home.env(), &progress, &mut || {
+        if !saw_phase1 {
+            saw_phase1 = true;
+            // Untitled chat is searchable by its displayed title (first_prompt) in Phase 1.
+            assert_eq!(
+                titles(&ro, "untitled_head_needle"),
+                ["untitled_head_needle prompt"]
+            );
+            // Straddling line on the 64-128 KiB file was NOT dropped.
+            assert_eq!(titles(&ro, "straddle_boundary_prompt").len(), 1);
+            // Huge hidden Codex subagent did NOT leak into Phase 1.
+            assert!(titles(&ro, "secret_subagent_tail_prompt").is_empty());
+            assert_eq!(search::load(&ro).unwrap().len(), 2);
+            progress.cancel();
+        }
+    })
+    .unwrap();
+    assert!(saw_phase1);
+
+    // Full follow-up completes Phase 2 and keeps the huge hidden subagent hidden.
+    index::refresh_interactive(&conn, &db, &home.env(), &Progress::default(), &mut || {}).unwrap();
+    assert_eq!(search::load(&ro).unwrap().len(), 2);
+    assert_eq!(
+        titles(&ro, "middle_only_token"),
+        ["untitled_head_needle prompt"]
+    );
+    assert_eq!(titles(&ro, "straddle_boundary_prompt").len(), 1);
+    assert!(titles(&ro, "secret_subagent_tail_prompt").is_empty());
+}
+
+#[test]
+fn cancelled_refresh_does_not_skip_summary_updates() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let big = "z".repeat(270 * 1024);
+    home.codex(
+        ".codex",
+        &id(1),
+        &[
+            codex::meta(&id(1), &shop),
+            codex::user("codex chat one").pop().unwrap(),
+            codex::injected(&big),
+        ],
+    );
+    home.codex_name(".codex", &id(1), "Named Codex Chat");
+
+    // Cancel after Phase 1 commits: summary fingerprint must not advance prematurely.
+    let db = home.db();
+    let conn = index::open(&db).unwrap();
+    let progress = Progress::default();
+    index::refresh_interactive(&conn, &db, &home.env(), &progress, &mut || {
+        progress.cancel();
+    })
+    .unwrap();
+
+    // Update the summary name before the follow-up run completes.
+    home.codex_name(".codex", &id(1), "Renamed Codex Chat");
+    index::refresh_interactive(&conn, &db, &home.env(), &Progress::default(), &mut || {}).unwrap();
+    let ro = index::open_read(&db).unwrap().unwrap();
+    assert_eq!(titles(&ro, "Renamed Codex"), ["Renamed Codex Chat"]);
+    assert_eq!(search::load(&ro).unwrap().len(), 1);
 }

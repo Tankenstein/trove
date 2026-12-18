@@ -26,7 +26,14 @@ impl Home {
     }
 
     pub fn path(&self) -> PathBuf {
-        fs::canonicalize(self.dir.path()).unwrap()
+        #[cfg(unix)]
+        {
+            fs::canonicalize(self.dir.path()).unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            self.dir.path().to_path_buf()
+        }
     }
 
     pub fn env(&self) -> Env {

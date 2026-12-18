@@ -1,19 +1,14 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use memchr::memmem::Finder;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Agent, Event, Format, Header, Lines, Msg, Role, clean, file_name, finder, prompt, text_of,
-    timestamp, walk,
+    Agent, Event, Format, Header, Lines, Msg, Role, Store, clean, file_name, prompt, text_of,
+    timestamp, top_level_str, walk,
 };
 use crate::env::Env;
-
-finder!(MESSAGE, br#""type":"message""#);
-finder!(SESSION_INFO, br#""type":"session_info""#);
-finder!(MODEL_CHANGE, br#""type":"model_change""#);
 
 pub struct Pi;
 
@@ -28,16 +23,15 @@ impl Agent for Pi {
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
         let mut roots: Vec<PathBuf> = env.path_var("PI_CODING_AGENT_DIR").into_iter().collect();
-        roots.push(env.home.join(".pi/agent"));
+        roots.push(env.home.join(".pi").join("agent"));
         roots
     }
 
-    fn stores(&self, root: &Path) -> Vec<(PathBuf, bool)> {
-        ["sessions", "agent/sessions"]
+    fn stores(&self, root: &Path) -> Vec<Store> {
+        [root.join("sessions"), root.join("agent").join("sessions")]
             .into_iter()
-            .map(|sub| root.join(sub))
             .filter(|dir| is_pi_store(dir))
-            .map(|dir| (dir, false))
+            .map(Store::active)
             .collect()
     }
 
@@ -79,8 +73,10 @@ impl Lines for Pi {
     }
 
     fn line(&self, b: &[u8]) -> Option<Event> {
-        let has = |f: &Finder| f.find(b).is_some();
-        if !(has(&MESSAGE) || has(&SESSION_INFO) || has(&MODEL_CHANGE)) {
+        if !matches!(
+            top_level_str(b, b"type").as_deref(),
+            Some(b"message" | b"session_info" | b"model_change")
+        ) {
             return None;
         }
         let l: Line = serde_json::from_slice(b).ok()?;
@@ -92,16 +88,22 @@ impl Lines for Pi {
                     "assistant" => Role::Assistant,
                     _ => return None,
                 };
-                let text = text_of(message.content?)?;
-                let text = match role {
-                    Role::User => prompt(&typed(&text)?)?,
-                    Role::Assistant => clean(&text)?,
+                let model = message.model.as_deref().and_then(clean);
+                let text = message.content.and_then(text_of).and_then(|t| match role {
+                    Role::User => typed(&t).and_then(|u| prompt(&u)),
+                    Role::Assistant => clean(&t),
+                });
+                let Some(text) = text else {
+                    return (role == Role::Assistant)
+                        .then_some(model)
+                        .flatten()
+                        .map(Event::Model);
                 };
                 Some(Event::Msg(Msg {
                     role,
                     text,
                     at: l.timestamp.as_deref().and_then(timestamp),
-                    model: message.model.map(Cow::into_owned),
+                    model,
                     folder: None,
                 }))
             }

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 mod common;
 
 use std::io::{BufRead, BufReader};
@@ -268,6 +270,7 @@ fn sees_changes_between_runs() {
     assert_eq!(stdout(&home.trove().output().unwrap()).lines().count(), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn index_is_private_and_in_the_cache_dir() {
     let home = Home::new();
@@ -287,10 +290,19 @@ fn index_is_private_and_in_the_cache_dir() {
     let db = cache.join("trove/index.db");
     assert!(db.exists(), "{} missing", db.display());
     use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    for suffix in ["", ".lock", "-wal", "-shm"] {
+        let mut p = db.as_os_str().to_owned();
+        p.push(suffix);
+        let p = std::path::PathBuf::from(p);
+        if p.exists() {
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{}",
+                p.display()
+            );
+        }
+    }
     assert_eq!(
         std::fs::metadata(db.parent().unwrap())
             .unwrap()

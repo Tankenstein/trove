@@ -2,12 +2,11 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use memchr::memmem::Finder;
 use serde::Deserialize;
 
 use super::{
-    Agent, Event, Format, Header, Lines, Msg, Role, Summary, clean, file_name, finder, is_uuid,
-    lines, prompt, timestamp, walk,
+    Agent, Event, Format, Header, Lines, Msg, Role, Store, Summary, clean, file_name, is_uuid,
+    lines, prompt, timestamp, top_level_str, top_level_str_and_field, walk,
 };
 use crate::env::Env;
 
@@ -28,12 +27,14 @@ impl Agent for Codex {
         roots
     }
 
-    fn stores(&self, root: &Path) -> Vec<(PathBuf, bool)> {
-        [("sessions", false), ("archived_sessions", true)]
-            .into_iter()
-            .map(|(dir, archived)| (root.join(dir), archived))
-            .filter(|(dir, _)| dir.is_dir())
-            .collect()
+    fn stores(&self, root: &Path) -> Vec<Store> {
+        [
+            Store::active(root.join("sessions")),
+            Store::archived(root.join("archived_sessions")),
+        ]
+        .into_iter()
+        .filter(|s| s.path.is_dir())
+        .collect()
     }
 
     fn chats(&self, store: &Path, found: &mut dyn FnMut(PathBuf)) {
@@ -107,26 +108,12 @@ fn thread_names(data: &[u8]) -> impl Iterator<Item = (String, String)> + '_ {
         .filter_map(|e| Some((e.id, clean(&e.thread_name?)?)))
 }
 
-/// Codex writes the `type` fields first, so the head is enough to classify a line, and huge
-/// lines are skipped unread.
-const HEAD: usize = 2048;
-
-finder!(SESSION_META, br#""type":"session_meta""#);
-finder!(EVENT_MSG, br#""type":"event_msg""#);
-finder!(RESPONSE_ITEM, br#""type":"response_item""#);
-finder!(TURN_CONTEXT, br#""type":"turn_context""#);
-finder!(USER_MESSAGE, br#""type":"user_message""#);
-finder!(AGENT_MESSAGE, br#""type":"agent_message""#);
-finder!(ITEM_COMPLETED, br#""type":"item_completed""#);
-finder!(MESSAGE, br#""type":"message""#);
-finder!(USER_ITEM, br#""type":"UserMessage""#);
-finder!(AGENT_ITEM, br#""type":"AgentMessage""#);
-finder!(ROLE_USER, br#""role":"user""#);
-finder!(ROLE_ASSISTANT, br#""role":"assistant""#);
-
 #[derive(Deserialize)]
-struct MetaLine {
-    timestamp: Option<String>,
+struct MetaLine<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    timestamp: Option<Cow<'a, str>>,
     payload: MetaPayload,
 }
 
@@ -142,7 +129,9 @@ struct MetaPayload {
 }
 
 #[derive(Deserialize)]
-struct TurnLine {
+struct TurnLine<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
     payload: Turn,
 }
 
@@ -153,6 +142,8 @@ struct Turn {
 
 #[derive(Deserialize)]
 struct EventLine<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
     #[serde(borrow)]
     timestamp: Option<Cow<'a, str>>,
     #[serde(borrow)]
@@ -161,22 +152,38 @@ struct EventLine<'a> {
 
 #[derive(Deserialize)]
 struct EventPayload<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
     #[serde(borrow)]
     message: Option<Cow<'a, str>>,
     #[serde(borrow)]
-    item: Option<Parts<'a>>,
+    item: Option<Item<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Item<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow, default)]
+    content: Vec<Part<'a>>,
 }
 
 #[derive(Deserialize)]
 struct ResponseLine<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
     #[serde(borrow)]
     timestamp: Option<Cow<'a, str>>,
     #[serde(borrow)]
-    payload: Parts<'a>,
+    payload: ResponsePayload<'a>,
 }
 
 #[derive(Deserialize)]
-struct Parts<'a> {
+struct ResponsePayload<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
     content: Vec<Part<'a>>,
 }
@@ -188,44 +195,60 @@ struct Part<'a> {
 }
 
 fn line(b: &[u8]) -> Option<Event> {
-    let head = &b[..b.len().min(HEAD)];
-    let has = |f: &Finder| f.find(head).is_some();
-    if has(&SESSION_META) {
-        None // read by `header`
-    } else if has(&TURN_CONTEXT) {
-        let TurnLine { payload } = serde_json::from_slice(b).ok()?;
-        payload.model.filter(|m| !m.is_empty()).map(Event::Model)
-    } else if has(&EVENT_MSG) {
-        if has(&USER_MESSAGE) {
-            event(b, Role::User)
-        } else if has(&AGENT_MESSAGE) {
-            event(b, Role::Assistant)
-        } else if has(&ITEM_COMPLETED) && has(&USER_ITEM) {
-            item(b, Role::User)
-        } else if has(&ITEM_COMPLETED) && has(&AGENT_ITEM) {
-            item(b, Role::Assistant)
-        } else {
-            None
+    let (kind, payload) = top_level_str_and_field(b, b"type", b"payload", |k| {
+        matches!(k, b"turn_context" | b"event_msg" | b"response_item")
+    })?;
+    match &*kind {
+        b"turn_context" => {
+            let l: TurnLine = serde_json::from_slice(b).ok()?;
+            (l.kind == "turn_context")
+                .then_some(l.payload.model.as_deref().and_then(clean))
+                .flatten()
+                .map(Event::Model)
         }
-    } else if has(&RESPONSE_ITEM) && has(&MESSAGE) {
-        if has(&ROLE_USER) {
-            response(b, Role::User)
-        } else if has(&ROLE_ASSISTANT) {
-            response(b, Role::Assistant)
-        } else {
-            None
+        b"event_msg" => {
+            let payload = payload?;
+            let (pk, item_raw) = top_level_str_and_field(payload, b"type", b"item", |k| {
+                matches!(k, b"user_message" | b"agent_message" | b"item_completed")
+            })?;
+            match &*pk {
+                b"user_message" => event(b, Role::User, "user_message"),
+                b"agent_message" => event(b, Role::Assistant, "agent_message"),
+                b"item_completed" => match top_level_str(item_raw?, b"type").as_deref()? {
+                    b"UserMessage" => item(b, Role::User, "UserMessage"),
+                    b"AgentMessage" => item(b, Role::Assistant, "AgentMessage"),
+                    _ => None,
+                },
+                _ => None,
+            }
         }
-    } else {
-        None
+        b"response_item" => {
+            let payload = payload?;
+            if top_level_str(payload, b"type").as_deref() != Some(b"message") {
+                return None;
+            }
+            match top_level_str(payload, b"role").as_deref()? {
+                b"user" => response(b, Role::User, "user"),
+                b"assistant" => response(b, Role::Assistant, "assistant"),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
 fn header(b: &[u8]) -> Option<Header> {
-    SESSION_META.find(&b[..b.len().min(HEAD)])?;
+    if top_level_str(b, b"type").as_deref() != Some(b"session_meta") {
+        return None;
+    }
     let MetaLine {
+        kind,
         timestamp: line_ts,
         payload: p,
     } = serde_json::from_slice(b).ok()?;
+    if kind != "session_meta" {
+        return None;
+    }
     let hidden = p
         .source
         .as_ref()
@@ -237,8 +260,8 @@ fn header(b: &[u8]) -> Option<Header> {
     let started = p
         .timestamp
         .as_deref()
-        .or(line_ts.as_deref())
-        .and_then(timestamp);
+        .and_then(timestamp)
+        .or_else(|| line_ts.as_deref().and_then(timestamp));
     Some(Header {
         id: Some(p.id).filter(|id| !id.is_empty()),
         cwd: Some(p.cwd).filter(|cwd| !cwd.is_empty()),
@@ -248,27 +271,39 @@ fn header(b: &[u8]) -> Option<Header> {
     })
 }
 
-fn event(b: &[u8], role: Role) -> Option<Event> {
+fn event(b: &[u8], role: Role, expected_kind: &str) -> Option<Event> {
     let l: EventLine = serde_json::from_slice(b).ok()?;
+    if l.kind != "event_msg" || l.payload.kind != expected_kind {
+        return None;
+    }
     message(role, &l.payload.message?, l.timestamp.as_deref())
 }
 
-fn item(b: &[u8], role: Role) -> Option<Event> {
+fn item(b: &[u8], role: Role, expected_item: &str) -> Option<Event> {
     let l: EventLine = serde_json::from_slice(b).ok()?;
-    message(role, &join(&l.payload.item?), l.timestamp.as_deref())
+    if l.kind != "event_msg" || l.payload.kind != "item_completed" {
+        return None;
+    }
+    let item = l.payload.item?;
+    if item.kind != expected_item {
+        return None;
+    }
+    message(role, &join(&item.content), l.timestamp.as_deref())
 }
 
-fn response(b: &[u8], role: Role) -> Option<Event> {
+fn response(b: &[u8], role: Role, expected_role: &str) -> Option<Event> {
     let l: ResponseLine = serde_json::from_slice(b).ok()?;
-    message(role, &join(&l.payload), l.timestamp.as_deref())
+    if l.kind != "response_item"
+        || l.payload.kind != "message"
+        || l.payload.role.as_deref() != Some(expected_role)
+    {
+        return None;
+    }
+    message(role, &join(&l.payload.content), l.timestamp.as_deref())
 }
 
-fn join(parts: &Parts) -> String {
-    let texts: Vec<&str> = parts
-        .content
-        .iter()
-        .filter_map(|p| p.text.as_deref())
-        .collect();
+fn join(content: &[Part<'_>]) -> String {
+    let texts: Vec<&str> = content.iter().filter_map(|p| p.text.as_deref()).collect();
     texts.join("\n")
 }
 
@@ -365,10 +400,17 @@ mod tests {
             r#"{"timestamp":"t","type":"event_msg","payload":{"type":"token_count","info":{}}}"#,
             r#"{"timestamp":"t","type":"compacted","payload":{"message":"","replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"repeat"}]}]}}"#,
             r#"{"timestamp":"t","type":"turn_context","payload":{"cwd":"/x"}}"#,
+            r#"{"timestamp":"t","type":"event_msg","payload":{"type":"error","message":"boom","details":{"type":"user_message"}}}"#,
         ];
         for line in lines {
             assert!(super::line(line.as_bytes()).is_none(), "{line}");
         }
+        // Real message with nested decoy `"type":"session_meta"` and keys past byte 2048.
+        let pad = "a".repeat(3000);
+        let reordered = format!(
+            r#"{{"payload":{{"message":"{pad}","nested":{{"type":"session_meta"}},"type":"user_message"}},"type":"event_msg","timestamp":"t"}}"#
+        );
+        assert_eq!(msg(&reordered), Some((Role::User, pad)));
     }
 
     #[test]
