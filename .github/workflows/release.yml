@@ -1,0 +1,167 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag to release (e.g. v0.1.4)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Verify & GitHub Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify version and extract changelog notes
+        id: meta
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$TAG' must be a semantic version tag like v0.1.4"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+
+          CARGO_VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "trove-cli") | .version')"
+          if [ "$CARGO_VERSION" != "$VERSION" ]; then
+            echo "::error::Tag version ($VERSION) does not match Cargo.toml version ($CARGO_VERSION)"
+            exit 1
+          fi
+
+          PREFIX="## [$VERSION]" awk '
+            BEGIN { prefix = ENVIRON["PREFIX"] }
+            index($0, prefix) == 1 { found = 1; next }
+            found && (index($0, "## [") == 1 || /^\[[^]]+\]: https?:\/\//) { exit }
+            found { lines[++n] = $0 }
+            END {
+              start = 1
+              while (start <= n && lines[start] ~ /^[ \t\r]*$/) start++
+              while (n >= start && lines[n] ~ /^[ \t\r]*$/) n--
+              for (i = start; i <= n; i++) print lines[i]
+            }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+
+          if [ ! -s "$RUNNER_TEMP/release-notes.md" ]; then
+            echo "::error::No release notes found for [$VERSION] in CHANGELOG.md"
+            exit 1
+          fi
+
+          PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Check formatting, clippy, tests, and packaging
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          cargo package --locked
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          PRE_ARGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            PRE_ARGS+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "trove $VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" "${PRE_ARGS[@]}"
+          else
+            gh release create "$TAG" --verify-tag --title "trove $VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" "${PRE_ARGS[@]}"
+          fi
+
+  crates-io:
+    name: Publish to crates.io
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout verified release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          persist-credentials: false
+
+      - name: Check crates.io status
+        id: check
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TOKEN" ]; then
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+          fi
+          STATUS="$(curl -sS -o /dev/null -w '%{http_code}' -A 'trove-cli-release (+https://github.com/Tankenstein/trove)' "https://crates.io/api/v1/crates/trove-cli/$VERSION")"
+          case "$STATUS" in
+            200)
+              echo "trove-cli $VERSION is already published on crates.io; skipping."
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Unexpected HTTP $STATUS checking crates.io for trove-cli $VERSION"
+              exit 1
+              ;;
+          esac
+
+      - name: Set up Rust toolchain
+        if: steps.check.outputs.published != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Authenticate with crates.io (Trusted Publishing)
+        id: auth
+        if: steps.check.outputs.published != 'true' && steps.check.outputs.has_token != 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish crate
+        if: steps.check.outputs.published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: cargo publish --locked

@@ -392,7 +392,7 @@ fn apply_term(
 fn rank_hits(
     sessions: &[Session],
     acc: HashMap<usize, Acc>,
-    base: &BasePath<'_>,
+    base: &BasePath,
     now: i64,
 ) -> Vec<Hit> {
     let top = acc
@@ -534,35 +534,40 @@ pub fn transcript(conn: &Connection, session: i64) -> Result<Vec<Excerpt>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-struct BasePath<'a> {
+pub(crate) struct BasePath {
     #[cfg(any(target_os = "macos", windows))]
-    parts: Vec<&'a std::ffi::OsStr>,
+    parts: Vec<std::ffi::OsString>,
     #[cfg(not(any(target_os = "macos", windows)))]
-    path: &'a Path,
+    path: PathBuf,
 }
 
-impl<'a> BasePath<'a> {
-    fn new(base: &'a Path) -> Self {
+impl BasePath {
+    pub(crate) fn new(base: &Path) -> Self {
         #[cfg(any(target_os = "macos", windows))]
         {
             BasePath {
-                parts: base.components().map(|c| c.as_os_str()).collect(),
+                parts: base
+                    .components()
+                    .map(|c| c.as_os_str().to_os_string())
+                    .collect(),
             }
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
-            BasePath { path: base }
+            BasePath {
+                path: base.to_path_buf(),
+            }
         }
     }
 
-    fn contains(&self, path: &str) -> bool {
+    pub(crate) fn contains(&self, path: &str) -> bool {
         #[cfg(any(target_os = "macos", windows))]
         {
             if self.parts.is_empty() {
                 return false;
             }
             let mut a = Path::new(path).components();
-            for &b in &self.parts {
+            for b in &self.parts {
                 let Some(c) = a.next() else {
                     return false;
                 };
@@ -581,7 +586,7 @@ impl<'a> BasePath<'a> {
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
-            !self.path.as_os_str().is_empty() && Path::new(path).starts_with(self.path)
+            !self.path.as_os_str().is_empty() && Path::new(path).starts_with(&self.path)
         }
     }
 }

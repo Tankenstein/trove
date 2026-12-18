@@ -21,6 +21,8 @@ never moves anything else.
 cargo install --locked trove-cli
 ```
 
+See [CHANGELOG.md](https://github.com/Tankenstein/trove/blob/main/CHANGELOG.md) for release notes.
+
 This installs the `trove` command. It needs Rust 1.89 or later, from
 [rustup.rs](https://rustup.rs), and a C compiler for the SQLite built into it. `--locked`
 builds with the exact dependency versions `trove` was tested with. To install from a clone
@@ -47,9 +49,12 @@ trove --show [--json] ID...
   the exact page, a shorter form of it: `…/pull/501/files#diff-3` finds chats that mention
   `…/pull/501`. Shortening stops at an id, so `…/pull/999` doesn't match other pull requests.
 - With no words, recent chats are listed, with those from the current folder first.
-- Keys: type to search, <kbd>↑</kbd>/<kbd>↓</kbd> (or <kbd>Ctrl-P</kbd>/<kbd>Ctrl-N</kbd>)
-  to move, <kbd>Enter</kbd> to resume, <kbd>Esc</kbd> to quit. <kbd>Ctrl-U</kbd> and
-  <kbd>Ctrl-W</kbd> clear the query or its last word.
+- Keys: type to search (with cursor editing via <kbd>←</kbd>/<kbd>→</kbd>, <kbd>Home</kbd>/<kbd>End</kbd>,
+  <kbd>Ctrl-A</kbd>/<kbd>Ctrl-E</kbd>, <kbd>Alt-←</kbd>/<kbd>Alt-→</kbd>, <kbd>Delete</kbd>,
+  <kbd>Ctrl-U</kbd>, and <kbd>Ctrl-W</kbd>), <kbd>↑</kbd>/<kbd>↓</kbd> (or <kbd>Ctrl-P</kbd>/<kbd>Ctrl-N</kbd>,
+  <kbd>Ctrl-K</kbd>/<kbd>Ctrl-J</kbd>) to move, <kbd>Tab</kbd> to filter to the current folder,
+  <kbd>Shift</kbd>/<kbd>Alt</kbd> + <kbd>↑</kbd>/<kbd>↓</kbd> to scroll the preview,
+  <kbd>Ctrl-Y</kbd> to copy the resume command, <kbd>Enter</kbd> to resume, <kbd>Esc</kbd> to quit.
 - When output is piped, matches are printed instead, one per line, tab-separated: age, agent,
   folder, title, resume command. `trove migration | head -1 | cut -f5` prints the command for
   the best match.
@@ -93,14 +98,18 @@ chat's folder, then runs the agent's own resume command.
 |---|---|---|
 | Claude Code | `projects/<folder>/<id>.jsonl` in `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.config/claude`, or any other dot-directory in your home (such as a second account's `~/.claude-2`) | `claude --resume <id>` |
 | Codex | `sessions/…/rollout-*.jsonl` and `archived_sessions/` in `$CODEX_HOME`, `~/.codex`, or any other dot-directory (such as `~/.codex-2`) | `codex resume <id>` |
-| OpenCode* | the SQLite database `~/.local/share/opencode/opencode.db` (or under `$XDG_DATA_HOME`), OpenCode 1.2 and later | `opencode --session <id>` |
-| Copilot CLI* | `~/.copilot/session-state/<id>/events.jsonl` (or under `$COPILOT_HOME` or another dot-directory), titled by `workspace.yaml` | `copilot --resume=<id>` |
-| Pi* | `~/.pi/agent/sessions/<folder>/<time>_<id>.jsonl` (or under `$PI_CODING_AGENT_DIR` or another dot-directory) | `pi --session <file>` |
+| OpenCode* | the SQLite database `~/.local/share/opencode/opencode.db` (or under `$XDG_DATA_HOME` / `$OPENCODE_DB`), OpenCode 1.2 and later (v1 & v2) | `opencode --session <id>` |
+| Copilot CLI* | `~/.copilot/session-state/<id>/events.jsonl` (and legacy flat `<id>.jsonl`, under `$COPILOT_HOME` or another dot-directory), titled by `workspace.yaml` | `copilot --resume=<id>` |
+| Pi* | `~/.pi/agent/sessions/<folder>/<time>_<id>.jsonl` (or under `$PI_CODING_AGENT_DIR`, `$PI_CODING_AGENT_SESSION_DIR`, or another dot-directory) | `pi --session <file>` |
 | Gemini CLI* | `~/.gemini/tmp/<project>/chats/session-*.jsonl` (or under `$GEMINI_CLI_HOME`), Gemini CLI 0.39 and later | `gemini --resume <id>` |
-| Antigravity CLI | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`, titled and placed by `conversation_summaries.db` | `agy --conversation <id>` |
+| Antigravity CLI | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`, titled and placed by `conversation_summaries.db` and `annotations/` | `agy --conversation <id>` |
 
 \* Untested: written from each agent's source code and docs, and tested only against files and
 databases made to match them, not against a real install. Reports and fixes are welcome.
+
+Note: chats discovered in secondary config directories (like `~/.claude-2` or `~/.codex-2`) need the
+matching environment variable (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`) exported in your
+shell when resuming.
 
 Stores and chat files shared through symlinks are read once. Subagent and review sessions aren't listed, nor
 are `codex exec` runs, which are usually started by scripts and other agents and which Codex's

@@ -93,6 +93,23 @@ fn pi() {
     let env = home.env().with("PI_CODING_AGENT_DIR", "~/custom-pi");
     let conn = home.refresh_with(&env);
     assert_eq!(search::load(&conn).unwrap().len(), 2);
+
+    // PI_CODING_AGENT_SESSION_DIR stores flat `<time>_<id>.jsonl` directly inside the directory,
+    // and bare `/skill:<name>` prompts stay searchable.
+    let flat = home
+        .path()
+        .join("flat-pi/2026-01-04T03-04-05-000Z_0199f002.jsonl");
+    write_lines(
+        &flat,
+        &[
+            json!({"type": "session", "version": 3, "id": "0199f002", "cwd": shop}).to_string(),
+            json!({"type": "message", "id": "a1", "message": {"role": "user", "content": "<skill name=\"review\" location=\"/s/SKILL.md\">\nBody\n</skill>"}}).to_string(),
+        ],
+    );
+    let env = env.with("PI_CODING_AGENT_SESSION_DIR", "~/flat-pi");
+    let conn = home.refresh_with(&env);
+    assert_eq!(search::load(&conn).unwrap().len(), 3);
+    assert_eq!(titles(&conn, "review"), ["/skill:review"]);
 }
 
 #[test]
@@ -161,6 +178,30 @@ fn copilot() {
         resume_command(&conn, "Renamed checkout"),
         format!("{} && copilot --resume={id}", cd(&app_v2))
     );
+
+    // `session.resume` updates the model, and legacy flat `<uuid>.jsonl` sessions are indexed.
+    append(
+        &dir.join("events.jsonl"),
+        &[json!({"type": "session.resume", "id": "f", "data": {"selectedModel": "claude-opus-4-6"}}).to_string()],
+    );
+    let legacy_id = "3f2a9b1c-0000-4000-8000-000000000099";
+    write_lines(
+        &home
+            .path()
+            .join(".copilot/session-state")
+            .join(format!("{legacy_id}.jsonl")),
+        &[
+            json!({"type": "session.start", "id": "a", "timestamp": "2026-01-02T03:04:05Z",
+                   "data": {"sessionId": legacy_id, "selectedModel": "gpt-5.4", "context": {"cwd": app}}}).to_string(),
+            json!({"type": "user.message", "id": "b", "data": {"content": "legacy flat session"}}).to_string(),
+        ],
+    );
+    let conn = home.refresh();
+    let all = search::load(&conn).unwrap();
+    let resumed = all.iter().find(|s| s.sid == id).unwrap();
+    assert_eq!(resumed.model, "claude-opus-4-6");
+    let legacy = all.iter().find(|s| s.sid == legacy_id).unwrap();
+    assert_eq!(legacy.title, "legacy flat session");
 }
 
 #[test]
@@ -343,6 +384,88 @@ fn agy() {
     let conn = home.refresh();
     assert_eq!(titles(&conn, "newer"), ["a newer chat"]);
     assert_eq!(titles(&conn, "rewound"), ["Idempotent charges"]);
+
+    // `annotations/<id>.pbtxt` toggles archived status without breaking incremental appends.
+    let notes = root.join("annotations").join(format!("{id}.pbtxt"));
+    fs::create_dir_all(notes.parent().unwrap()).unwrap();
+    fs::write(&notes, "archived: true\n").unwrap();
+    let conn = home.refresh();
+    assert!(
+        search::load(&conn)
+            .unwrap()
+            .iter()
+            .find(|s| s.sid == id)
+            .unwrap()
+            .archived
+    );
+    append(&path, &[user("follow up while archived")]);
+    let conn = home.refresh();
+    let archived_chat = search::load(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.sid == id)
+        .unwrap();
+    assert!(archived_chat.archived);
+    assert!(messages(&conn, "Idempotent charges").contains(&"follow up while archived".into()));
+
+    fs::write(&notes, "archived: false\n").unwrap();
+    set_age(&notes, 0);
+    let conn = home.refresh();
+    assert!(
+        !search::load(&conn)
+            .unwrap()
+            .iter()
+            .find(|s| s.sid == id)
+            .unwrap()
+            .archived
+    );
+
+    // Proto3 omits default `archived: false` on rewrite, and deleting the `.pbtxt` also unarchives.
+    fs::write(&notes, "archived: true # re-archived\n").unwrap();
+    set_age(&notes, 20);
+    let conn = home.refresh();
+    assert!(
+        search::load(&conn)
+            .unwrap()
+            .iter()
+            .find(|s| s.sid == id)
+            .unwrap()
+            .archived
+    );
+    fs::write(&notes, "last_user_view_time { seconds: 1767323050 }\n").unwrap();
+    set_age(&notes, 10);
+    let conn = home.refresh();
+    assert!(
+        !search::load(&conn)
+            .unwrap()
+            .iter()
+            .find(|s| s.sid == id)
+            .unwrap()
+            .archived,
+        "rewriting .pbtxt without archived: must unarchive"
+    );
+    fs::write(&notes, "archived: true;\n").unwrap();
+    set_age(&notes, 5);
+    let conn = home.refresh();
+    assert!(
+        search::load(&conn)
+            .unwrap()
+            .iter()
+            .find(|s| s.sid == id)
+            .unwrap()
+            .archived
+    );
+    fs::remove_file(&notes).unwrap();
+    let conn = home.refresh();
+    assert!(
+        !search::load(&conn)
+            .unwrap()
+            .iter()
+            .find(|s| s.sid == id)
+            .unwrap()
+            .archived,
+        "deleting .pbtxt must unarchive"
+    );
 }
 
 #[test]
@@ -658,4 +781,179 @@ fn opencode_older_schema_and_null_parts_still_index() {
     let index = home.refresh();
     assert_eq!(titles(&index, "legacy"), ["Legacy chat"]);
     assert_eq!(messages(&index, "Legacy chat"), ["works on older schema"]);
+}
+
+#[test]
+fn opencode_v2_upgrade_and_env_db() {
+    let home = Home::new();
+    let api = home.project("api");
+    let custom_db = home.path().join("custom-oc/my-chats.db");
+    fs::create_dir_all(custom_db.parent().unwrap()).unwrap();
+    let conn = Connection::open(&custom_db).unwrap();
+    // Upgraded DB containing both legacy V1 tables and OpenCode v2 (`session_v2`/`session_message`).
+    conn.execute_batch(
+        "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+                              model TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER);
+         CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+         CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+         CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+                                 model TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER);
+         CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER NOT NULL,
+                                      time_created INTEGER, time_updated INTEGER, data TEXT);
+         CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message(session_id, seq);",
+    )
+    .unwrap();
+    // Migrated session present in both V1 (stale) and V2 (updated): V2 must win.
+    conn.execute(
+        "INSERT INTO session VALUES ('ses_shared', NULL, ?1, 'Old V1 title', NULL, 1767323045000, 1767323050000, NULL)",
+        [&api],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message VALUES ('m_old', 'ses_shared', 1767323046000, 1767323046000, '{\"role\":\"user\"}')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p_old', 'm_old', 'ses_shared', 1767323046000, 1767323046000, '{\"type\":\"text\",\"text\":\"stale v1 text\"}')",
+        [],
+    )
+    .unwrap();
+    // Unmigrated V1-only session still remains visible, and malformed part JSON doesn't fail reads.
+    conn.execute(
+        "INSERT INTO session VALUES ('ses_v1_only', NULL, ?1, 'Only V1', NULL, 1767323045000, 1767323050000, NULL)",
+        [&api],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message VALUES ('m_v1', 'ses_v1_only', 1767323046000, 1767323046000, ?1)",
+        [
+            json!({"role": "user", "model": {"providerID": "openai", "modelID": "gpt-5.4"}})
+                .to_string(),
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p_bad', 'm_v1', 'ses_v1_only', 1767323046000, 1767323046000, 'not json'),
+                                 ('p_ok', 'm_v1', 'ses_v1_only', 1767323046000, 1767323046000, '{\"type\":\"text\",\"text\":\"v1 fallback model\"}')",
+        [],
+    )
+    .unwrap();
+
+    // V2 rows: migrated session + untitled ("New session") archived session + subagent session.
+    conn.execute(
+        "INSERT INTO session_v2 VALUES
+            ('ses_shared', NULL, ?1, 'Fresh V2 title', NULL, 1767323045000, 1767323060000, NULL),
+            ('ses_v2_new', '', ?1, 'New session', '{\"id\":\"gemini-2.5-pro\",\"providerID\":\"google\"}', 1767323045000, 1767323070000, 1767323080000),
+            ('ses_v2_sub', 'ses_shared', ?1, 'Subagent', NULL, 1767323045000, 1767323070000, NULL)",
+        [&api],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message VALUES
+            ('sm1', 'ses_shared', 'user', 1, 1767323046000, 1767323046000, ?1),
+            ('sm2', 'ses_shared', 'tool', 2, 1767323047000, 1767323047000, '{\"output\":\"ignored tool\"}'),
+            ('sm3', 'ses_shared', 'assistant', 3, 1767323048000, 1767323048000, ?2),
+            ('sm4', 'ses_shared', 'compaction', 4, 1767323049000, 1767323049000, '{\"text\":\"compacted\"}'),
+            ('sm5', 'ses_v2_new', 'user', 1, 1767323050000, 1767323050000, '{\"text\":\"\",\"content\":\"bare new session prompt\"}'),
+            ('sm6', 'ses_v2_sub', 'user', 1, 1767323050000, 1767323050000, '{\"text\":\"hidden subagent v2\"}')",
+        params![
+            json!({"text": "upgrade to opencode v2"}).to_string(),
+            json!({
+                "model": {"id": "claude-opus-4-6", "providerID": "anthropic"},
+                "content": [
+                    {"type": "reasoning", "text": "internal thought"},
+                    {"type": "text", "text": "Migrated cleanly."}
+                ]
+            })
+            .to_string(),
+        ],
+    )
+    .unwrap();
+    // Corrupt NULL-id row must not abort scanning valid sessions.
+    conn.execute(
+        "INSERT INTO session_v2 VALUES (NULL, NULL, ?1, 'Corrupt', NULL, 0, 0, NULL)",
+        [&api],
+    )
+    .unwrap();
+
+    set_age(&custom_db, 10);
+    let env = home.env().with("OPENCODE_DB", &custom_db);
+    let index = home.refresh_with(&env);
+    assert_eq!(titles(&index, "migrated"), ["Fresh V2 title"]);
+    assert_eq!(
+        messages(&index, "Fresh V2 title"),
+        ["upgrade to opencode v2", "Migrated cleanly."]
+    );
+    assert!(titles(&index, "stale v1").is_empty());
+    assert!(titles(&index, "hidden subagent v2").is_empty());
+    let all = search::load(&index).unwrap();
+    let shared = all.iter().find(|s| s.sid == "ses_shared").unwrap();
+    assert_eq!(shared.model, "claude-opus-4-6");
+    let v2_new = all.iter().find(|s| s.sid == "ses_v2_new").unwrap();
+    assert_eq!(
+        (
+            v2_new.title.as_str(),
+            v2_new.archived,
+            v2_new.model.as_str()
+        ),
+        ("bare new session prompt", true, "gemini-2.5-pro")
+    );
+    let v1_only = all.iter().find(|s| s.sid == "ses_v1_only").unwrap();
+    assert_eq!(v1_only.model, "gpt-5.4");
+
+    // Appending a new V2 message bumps `MAX(seq)` and refreshes the session.
+    conn.execute(
+        "INSERT INTO session_message VALUES ('sm7', 'ses_shared', 'user', 5, 1767323090000, 1767323090000, '{\"text\":\"second v2 question\"}')",
+        [],
+    )
+    .unwrap();
+    set_age(&custom_db, 0);
+    let index = home.refresh_with(&env);
+    assert_eq!(messages(&index, "Fresh V2 title").len(), 3);
+
+    // OPENCODE_DB also accepts `.sqlite` extension.
+    let sqlite_db = custom_db.parent().unwrap().join("alt.sqlite");
+    fs::copy(&custom_db, &sqlite_db).unwrap();
+    let sqlite_env = home.env().with("OPENCODE_DB", &sqlite_db);
+    let index = home.refresh_with(&sqlite_env);
+    assert_eq!(titles(&index, "migrated"), ["Fresh V2 title"]);
+}
+
+#[test]
+fn multi_root_summary_files_preserve_discovery_precedence() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let sid = common::id(42);
+    home.codex(
+        ".codex",
+        &sid,
+        &common::codex::session(&sid, &shop, "multi root codex prompt", "Done."),
+    );
+    // Secondary root `.codex-2` sorts after `.codex` in discovery order; its title must always win
+    // even when only `.codex/session_index.jsonl` changes later.
+    fs::create_dir_all(home.path().join(".codex-2/sessions")).unwrap();
+    let idx1 = home.path().join(".codex/session_index.jsonl");
+    let idx2 = home.path().join(".codex-2/session_index.jsonl");
+    write_lines(
+        &idx1,
+        &[json!({"id": sid, "thread_name": "Root One"}).to_string()],
+    );
+    write_lines(
+        &idx2,
+        &[json!({"id": sid, "thread_name": "Root Two Wins"}).to_string()],
+    );
+    set_age(&idx1, 20);
+    set_age(&idx2, 20);
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, "codex prompt"), ["Root Two Wins"]);
+
+    // Modify ONLY root 1's summary file; root 2 (later in discovery order) must still win!
+    write_lines(
+        &idx1,
+        &[json!({"id": sid, "thread_name": "Root One Updated"}).to_string()],
+    );
+    set_age(&idx1, 5);
+    let conn = home.refresh();
+    assert_eq!(titles(&conn, "codex prompt"), ["Root Two Wins"]);
 }

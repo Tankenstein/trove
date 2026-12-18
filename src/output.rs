@@ -119,6 +119,14 @@ fn conversation(s: &Session, transcript: &[Excerpt], tz: &TimeZone) -> String {
         ("folder", printable(&s.cwd)),
         ("started", datetime(s.started, tz)),
         ("updated", datetime(s.updated, tz)),
+        (
+            "archived",
+            if s.archived {
+                "yes".into()
+            } else {
+                String::new()
+            },
+        ),
         ("id", s.sid.clone()),
         ("resume", printable(&resume::command(s, Quoting::Posix))),
     ];

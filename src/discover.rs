@@ -31,7 +31,8 @@ pub fn discover(env: &Env) -> Discovery {
             .flatten()
             .filter(|e| {
                 e.file_name().as_encoded_bytes().starts_with(b".")
-                    && e.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink())
+                    && e.file_type()
+                        .is_ok_and(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir()))
             })
             .map(|e| e.path())
             .collect();
@@ -56,7 +57,7 @@ pub fn discover(env: &Env) -> Discovery {
                 }
             }
             for file in agent.summary_files(root) {
-                if first_visit(&mut seen, agent, &file) {
+                if file.to_str().is_some() && first_visit(&mut seen, agent, &file) {
                     summary_files.push((agent, file));
                 }
             }

@@ -1,13 +1,14 @@
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Agent, Event, Format, Lines, Msg, Role, Store, clean, file_name, has_top_level_key, is_uuid,
-    json_array_any, lines, prompt, text_of, timestamp, top_level_field, top_level_str,
-    top_level_str_and_field, walk,
+    Agent, Event, Format, JsonStr, Lines, Msg, Role, Store, Walk, clean, file_name, has_text_block,
+    is_uuid, lines, prompt, read_json_bool, read_json_str, skip_value, text_of, timestamp,
+    top_level_field, top_level_str, walk, walk_top_level,
 };
 use crate::env::Env;
 
@@ -90,6 +91,10 @@ struct Line<'a> {
     is_sidechain: Option<bool>,
     #[serde(rename = "isCompactSummary")]
     is_compact_summary: Option<bool>,
+    #[serde(rename = "isApiErrorMessage")]
+    is_api_error_message: Option<bool>,
+    #[serde(rename = "isVisibleInTranscriptOnly")]
+    is_visible_in_transcript_only: Option<bool>,
     #[serde(borrow)]
     origin: Option<&'a RawValue>,
     #[serde(rename = "customTitle", borrow)]
@@ -118,34 +123,78 @@ struct Origin<'a> {
     kind: Option<Cow<'a, str>>,
 }
 
-fn has_text_block(content: &[u8]) -> bool {
-    json_array_any(content, |elem| {
-        match top_level_str(elem, b"type").as_deref() {
-            Some(b"text") => true,
-            Some(_) => false,
-            None => has_top_level_key(elem, b"text"),
-        }
-    })
-}
-
 fn clean_model(model: Option<&str>) -> Option<String> {
     // `<synthetic>` marks replies Claude Code wrote itself.
     model.and_then(clean).filter(|m| !m.starts_with('<'))
 }
 
-fn is_excluded_line(b: &[u8]) -> bool {
-    [b"isMeta".as_slice(), b"isSidechain", b"isCompactSummary"]
-        .into_iter()
-        .any(|k| top_level_field(b, k) == Some(b"true"))
+fn scan_claude_line(b: &[u8]) -> Option<(JsonStr<'_>, Option<&[u8]>)> {
+    let mut kind: Option<Cow<'_, [u8]>> = None;
+    let mut msg: Option<&[u8]> = None;
+    let walked = walk_top_level(b, |k, v_start| match k {
+        b"isMeta"
+        | b"isSidechain"
+        | b"isCompactSummary"
+        | b"isApiErrorMessage"
+        | b"isVisibleInTranscriptOnly" => match read_json_bool(b, v_start) {
+            Some((true, _)) => ControlFlow::Break(()),
+            Some((false, end)) => ControlFlow::Continue(Some(end)),
+            None => ControlFlow::Continue(None),
+        },
+        b"type" => {
+            let Some((val, end)) = read_json_str(b, v_start) else {
+                return ControlFlow::Break(());
+            };
+            if !matches!(
+                &*val,
+                b"user" | b"assistant" | b"custom-title" | b"ai-title" | b"summary"
+            ) {
+                return ControlFlow::Break(());
+            }
+            kind = Some(val);
+            ControlFlow::Continue(Some(end))
+        }
+        b"message" => {
+            let Some(end) = skip_value(b, v_start) else {
+                return ControlFlow::Break(());
+            };
+            msg = Some(&b[v_start..end]);
+            ControlFlow::Continue(Some(end))
+        }
+        _ => ControlFlow::Continue(None),
+    });
+    if walked != Walk::Done {
+        return None;
+    }
+    kind.map(|k| (k, msg))
+}
+
+fn scan_assistant_msg(msg: &[u8]) -> Option<(Option<&[u8]>, Option<JsonStr<'_>>)> {
+    let mut content: Option<&[u8]> = None;
+    let mut model: Option<JsonStr<'_>> = None;
+    let walked = walk_top_level(msg, |k, v_start| match k {
+        b"content" => {
+            let Some(end) = skip_value(msg, v_start) else {
+                return ControlFlow::Break(());
+            };
+            content = Some(&msg[v_start..end]);
+            ControlFlow::Continue(Some(end))
+        }
+        b"model" => {
+            if let Some((val, end)) = read_json_str(msg, v_start) {
+                model = Some(val);
+                ControlFlow::Continue(Some(end))
+            } else {
+                ControlFlow::Continue(None)
+            }
+        }
+        _ => ControlFlow::Continue(None),
+    });
+    (walked == Walk::Done).then_some((content, model))
 }
 
 fn line(b: &[u8]) -> Option<Event> {
-    let (kind, msg) = top_level_str_and_field(b, b"type", b"message", |k| {
-        matches!(
-            k,
-            b"user" | b"assistant" | b"custom-title" | b"ai-title" | b"summary"
-        )
-    })?;
+    let (kind, msg) = scan_claude_line(b)?;
     match &*kind {
         b"user" => {
             if let Some(msg) = msg
@@ -157,17 +206,19 @@ fn line(b: &[u8]) -> Option<Event> {
             }
         }
         b"assistant" => {
-            if let Some(msg) = msg
-                && let Some(content) = top_level_field(msg, b"content")
-                && content.starts_with(b"[")
-                && !has_text_block(content)
-            {
-                let model = top_level_str(msg, b"model").and_then(|m| {
-                    std::str::from_utf8(&m)
-                        .ok()
-                        .and_then(|s| clean_model(Some(s)))
-                });
-                return model.filter(|_| !is_excluded_line(b)).map(Event::Model);
+            if let Some(msg) = msg {
+                let (content, model) = scan_assistant_msg(msg)?;
+                if let Some(content) = content
+                    && content.starts_with(b"[")
+                    && !has_text_block(content)
+                {
+                    let model = model.and_then(|m| {
+                        std::str::from_utf8(&m)
+                            .ok()
+                            .and_then(|s| clean_model(Some(s)))
+                    });
+                    return model.map(Event::Model);
+                }
             }
         }
         b"custom-title" | b"ai-title" | b"summary" => {}
@@ -186,7 +237,11 @@ fn line(b: &[u8]) -> Option<Event> {
 }
 
 fn message(l: Line, role: Role) -> Option<Event> {
-    if l.is_meta == Some(true) || l.is_sidechain == Some(true) || l.is_compact_summary == Some(true)
+    if l.is_meta == Some(true)
+        || l.is_sidechain == Some(true)
+        || l.is_compact_summary == Some(true)
+        || l.is_api_error_message == Some(true)
+        || l.is_visible_in_transcript_only == Some(true)
     {
         return None;
     }
@@ -218,18 +273,30 @@ fn message(l: Line, role: Role) -> Option<Event> {
     }))
 }
 
-/// A prompt as typed: Claude Code adds system reminders to it, and wraps commands and shell
-/// input in tags.
+/// A prompt as typed: Claude Code adds system reminders and IDE context blocks to it, and wraps
+/// commands and shell input in tags.
 fn typed(text: &str) -> Option<String> {
-    let text = strip_blocks(text, "system-reminder");
+    let text = if text.contains('<') {
+        let text = strip_blocks(
+            Cow::Borrowed(text),
+            "<system-reminder>",
+            "</system-reminder>",
+        );
+        let text = strip_blocks(text, "<ide_opened_file>", "</ide_opened_file>");
+        strip_blocks(text, "<ide_selection>", "</ide_selection>")
+    } else {
+        Cow::Borrowed(text)
+    };
     let t = text.trim();
     if t.starts_with("<command-") {
-        let name = inner(t, "command-name").unwrap_or("");
-        let args = inner(t, "command-args").unwrap_or("").trim();
+        let name = inner(t, "<command-name>", "</command-name>").unwrap_or("");
+        let args = inner(t, "<command-args>", "</command-args>")
+            .unwrap_or("")
+            .trim();
         return (!args.is_empty()).then(|| format!("{name} {args}"));
     }
     if t.starts_with("<bash-input>") {
-        return inner(t, "bash-input").map(str::to_owned);
+        return inner(t, "<bash-input>", "</bash-input>").map(str::to_owned);
     }
     if t.starts_with("[Request interrupted by user") {
         return None;
@@ -237,15 +304,14 @@ fn typed(text: &str) -> Option<String> {
     Some(t.to_owned())
 }
 
-fn strip_blocks<'a>(text: &'a str, tag: &str) -> Cow<'a, str> {
-    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
-    if !text.contains(&open) {
-        return Cow::Borrowed(text);
+fn strip_blocks<'a>(text: Cow<'a, str>, open: &str, close: &str) -> Cow<'a, str> {
+    if !text.contains(open) {
+        return text;
     }
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(&open) {
-        let Some(end) = rest[start..].find(&close) else {
+    let mut rest: &str = &text;
+    while let Some(start) = rest.find(open) {
+        let Some(end) = rest[start..].find(close) else {
             break;
         };
         out.push_str(&rest[..start]);
@@ -255,10 +321,9 @@ fn strip_blocks<'a>(text: &'a str, tag: &str) -> Cow<'a, str> {
     Cow::Owned(out)
 }
 
-fn inner<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let start = text.find(&open)? + open.len();
-    let end = text[start..].find(&format!("</{tag}>"))?;
+fn inner<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = text.find(open)? + open.len();
+    let end = text[start..].find(close)?;
     Some(&text[start..start + end])
 }
 
@@ -271,13 +336,10 @@ fn string(raw: Option<&RawValue>) -> Option<String> {
 /// chat may have moved on from.
 fn launch_folder(file: &Path, data: &[u8]) -> Option<String> {
     let dir = file.parent().map(file_name)?;
-    lines(data).find_map(|line| {
-        let raw = top_level_field(line, b"cwd")?;
-        let cwd: String = raw
-            .starts_with(b"\"")
-            .then(|| serde_json::from_slice(raw).ok())
-            .flatten()?;
-        project_dir_matches(dir, &cwd).then_some(cwd)
+    lines(data).take(256).find_map(|line| {
+        let raw = top_level_str(line, b"cwd")?;
+        let cwd = std::str::from_utf8(&raw).ok()?;
+        project_dir_matches(dir, cwd).then(|| cwd.to_owned())
     })
 }
 
@@ -351,6 +413,14 @@ mod tests {
         assert_eq!(
             typed("<bash-input>git status</bash-input>").as_deref(),
             Some("git status")
+        );
+        assert_eq!(
+            typed("<ide_opened_file>The user opened src/main.rs</ide_opened_file>\n<ide_selection>fn main()</ide_selection>\nfix startup").as_deref(),
+            Some("fix startup")
+        );
+        assert_eq!(
+            typed("<ide_opened_file>src/main.rs</ide_opened_file>\n<command-name>/review</command-name><command-args>42</command-args>").as_deref(),
+            Some("/review 42")
         );
     }
 
@@ -432,6 +502,20 @@ mod tests {
         assert!(super::line(synth_model.as_bytes()).is_none());
         let sidechain_model = r#"{"type":"assistant","isSidechain":true,"message":{"model":"claude-opus-4-6","content":[{"type":"tool_use","name":"Read","input":{}}]}}"#;
         assert!(super::line(sidechain_model.as_bytes()).is_none());
+        let api_err = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: 529 Overloaded"}]}}"#;
+        assert!(super::line(api_err.as_bytes()).is_none());
+        let transcript_only = r#"{"type":"assistant","isVisibleInTranscriptOnly":true,"message":{"content":[{"type":"text","text":"No response requested."}]}}"#;
+        assert!(super::line(transcript_only.as_bytes()).is_none());
+        // Array-of-string content is kept, trailing exclusion flags work, and truncated JSON is rejected.
+        let str_array = r#"{"type":"user","message":{"content":["bare string item"]}}"#;
+        assert_eq!(
+            msg(str_array),
+            Some((Role::User, "bare string item".into()))
+        );
+        let trailing_err = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"err"}]},"isApiErrorMessage":true}"#;
+        assert!(super::line(trailing_err.as_bytes()).is_none());
+        let truncated = r#"{"type":"assistant","message":{"model":"claude-opus-4-6","content":[{"type":"tool_use"}]},"bad":"unterminated"#;
+        assert!(super::line(truncated.as_bytes()).is_none());
     }
 
     #[test]

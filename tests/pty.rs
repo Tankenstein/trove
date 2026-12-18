@@ -14,9 +14,22 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 
 const ESC: &str = "\x1b";
 const ENTER: &str = "\r";
+const TAB: &str = "\t";
 const DOWN: &str = "\x1b[B";
+const RIGHT: &str = "\x1b[C";
+const LEFT: &str = "\x1b[D";
+const HOME: &str = "\x1b[H";
+const END: &str = "\x1b[F";
+const ALT_DOWN: &str = "\x1b[1;3B";
+const ALT_UP: &str = "\x1b[1;3A";
+const CTRL_A: &str = "\x01";
 const CTRL_C: &str = "\x03";
+const CTRL_D: &str = "\x04";
+const CTRL_E: &str = "\x05";
+const CTRL_J: &str = "\x0a";
+const CTRL_K: &str = "\x0b";
 const CTRL_U: &str = "\x15";
+const CTRL_Y: &str = "\x19";
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const ROWS: usize = 30;
@@ -418,39 +431,70 @@ fn moving_the_selection_moves_nothing_else() {
     term.send(DOWN);
     term.expect("Rivers and coasts.");
     let after = term.screen();
-    let rows = [
-        "zebra stripes",
-        "otter habitats",
-        "zoo  zebra stripes",
-        "other  otter habitats",
-    ];
+    let rows = ["zebra stripes", "otter habitats", "zoo", "other"];
     assert_eq!(
         lines_of(&before, &rows),
         lines_of(&after, &rows),
         "before:\n{before}\nafter:\n{after}"
     );
     assert!(lines_of(&after, &rows).iter().all(Option::is_some));
+    assert!(after.contains("2 / 2"), "{after}");
     term.send(ESC);
     term.wait();
 }
 
 #[test]
-fn every_row_shows_its_folder_and_an_excerpt() {
-    let (home, _, _) = home_with_chats();
+fn every_row_shows_its_folder_and_distinct_excerpt() {
+    let home = Home::new();
+    fake_agents(&home);
+    let zoo = home.project("zoo");
+    let other = home.project("other");
+    // Single-turn untitled chat: title == last_prompt, so line 2 doesn't repeat the title.
+    home.claude(
+        ".claude",
+        &zoo,
+        &id(1),
+        &[
+            claude::user("zebra stripes", &zoo),
+            claude::assistant("They help with flies.", &zoo),
+        ],
+    );
+    // Multi-turn chat: title != last_prompt, so line 2 shows the last prompt.
+    let multi = home.claude(
+        ".claude",
+        &other,
+        &id(2),
+        &[
+            claude::user("otter habitats", &other),
+            claude::assistant("Rivers and coasts.", &other),
+            claude::user("what do they eat", &other),
+            claude::assistant("Fish and shellfish.", &other),
+        ],
+    );
+    set_age(&multi, 3600);
     let mut term = Term::spawn(trove(&home, &[]));
     term.expect("2 chats");
     let screen = term.screen();
     let lines: Vec<&str> = screen.lines().collect();
-    for (title, second) in [
-        ("zebra stripes", "zoo  zebra stripes"),
-        ("otter habitats", "other  otter habitats"),
-    ] {
-        let at = lines
-            .iter()
-            .position(|l| l.contains(title) && l.contains(" · "))
-            .unwrap();
-        assert!(lines[at + 1].contains(second), "{screen}");
-    }
+
+    let single_at = lines
+        .iter()
+        .position(|l| l.contains("zebra stripes") && l.contains(" · "))
+        .unwrap();
+    assert!(lines[single_at + 1].contains("zoo"), "{screen}");
+    assert!(
+        !lines[single_at + 1].contains("zebra stripes"),
+        "single-turn untitled chat duplicated its title on line 2:\n{screen}"
+    );
+
+    let multi_at = lines
+        .iter()
+        .position(|l| l.contains("otter habitats") && l.contains(" · "))
+        .unwrap();
+    assert!(
+        lines[multi_at + 1].contains("other  what do they eat"),
+        "{screen}"
+    );
     term.send(ESC);
     term.wait();
 }
@@ -473,7 +517,7 @@ fn rows_show_agent_model_size_and_times() {
         "{screen}"
     );
     assert!(
-        row("otter habitats").contains("codex · gpt-6-astra · 2 msgs · Sep 1 · "),
+        row("otter habitats").contains("codex · gpt-6 astra · 2 msgs · Sep 1 · "),
         "{screen}"
     );
     term.send(ESC);
@@ -933,6 +977,236 @@ fn picker_preview_sanitizes_control_characters_and_ctrl_w_handles_unicode() {
     term.paste("alpha\u{00a0}prompt");
     term.expect_query("alpha");
     term.send("\x17");
+    term.send(ESC);
+    assert_eq!(term.wait(), 0);
+}
+
+#[test]
+fn cursor_editing_and_vim_keys_work_in_picker() {
+    let (home, _, other) = home_with_chats();
+    let mut term = Term::spawn(trove(&home, &[]));
+    term.expect("2 chats");
+    // Type "tter", move to start with Ctrl-A, insert 'o' -> "otter"
+    term.send("tter");
+    term.expect_query("tter");
+    term.send(CTRL_A);
+    term.send("o");
+    term.expect_query("otter");
+    term.expect("1 of 2");
+    // Move to end with Ctrl-E, add "x", move left once, delete 'x' with Ctrl-D
+    term.send(CTRL_E);
+    term.send("x");
+    term.expect_query("otterx");
+    term.send(LEFT);
+    term.send(CTRL_D);
+    term.expect_query("otter");
+    term.expect("1 of 2");
+    // Verify Home/Right mid-line insertion, then clear and test Ctrl-J/Ctrl-K navigation.
+    term.send(HOME);
+    term.send(RIGHT);
+    term.send("Z");
+    term.expect_query("oZtter");
+    term.send(END);
+    term.send(CTRL_U);
+    term.expect("2 chats");
+    term.send(CTRL_J);
+    term.expect("2 / 2");
+    term.send(CTRL_K);
+    term.expect("2 chats");
+    term.send(CTRL_J);
+    term.expect("2 / 2");
+    term.send(ENTER);
+    term.expect("codex started");
+    assert_eq!(term.wait(), 0);
+    assert_eq!(
+        agent_log(&home),
+        format!("codex|{other}|{other}|resume {}\n", id(2))
+    );
+}
+
+#[test]
+fn tab_toggles_current_folder_filter() {
+    let (home, zoo, _) = home_with_chats();
+    let mut cmd = trove(&home, &[]);
+    cmd.cwd(&zoo);
+    let mut term = Term::spawn(cmd);
+    term.expect("2 chats");
+    term.send(TAB);
+    term.expect("in zoo · 1 chat");
+    assert!(
+        !term.screen().contains("otter habitats"),
+        "{}",
+        term.screen()
+    );
+    // Searching for a chat outside the current folder shows "No matches in zoo.".
+    term.send("otter");
+    term.expect("No matches in zoo.");
+    term.send(CTRL_U);
+    term.expect("in zoo · 1 chat");
+    term.send(TAB);
+    term.expect("2 chats");
+    term.expect("otter habitats");
+    term.send(ESC);
+    assert_eq!(term.wait(), 0);
+}
+
+fn b64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let t = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((t >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((t >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((t >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(t & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[test]
+fn ctrl_y_copies_resume_command_via_osc52_without_bel() {
+    let (home, zoo, _) = home_with_chats();
+    let mut term = Term::spawn(trove(&home, &[]));
+    term.expect("2 chats");
+    term.send(CTRL_Y);
+    term.expect("copied");
+    let raw = String::from_utf8_lossy(&term.output.lock().unwrap()).into_owned();
+    let expected = format!(
+        "cd {} && claude --resume {}",
+        trove::shell::quote(&zoo, trove::shell::Quoting::Posix),
+        id(1)
+    );
+    let seq = format!("\x1b]52;c;{}\x1b\\", b64(expected.as_bytes()));
+    assert!(
+        raw.contains(&seq),
+        "expected exact ST-terminated OSC 52 payload for {expected:?}"
+    );
+    assert!(!raw.contains('\x07'), "OSC 52 emitted BEL instead of ST");
+    term.send(ESC);
+    assert_eq!(term.wait(), 0);
+}
+
+#[test]
+fn long_model_names_and_paths_fit_cleanly_in_list_and_preview() {
+    let home = Home::new();
+    fake_agents(&home);
+    let deep = home.project("org/workspace/backend/services/payments-gateway");
+    let reply = serde_json::json!({
+        "parentUuid": "u1", "isSidechain": false,
+        "message": {"model": "gemini-4-neon-preview", "id": "msg", "type": "message", "role": "assistant",
+                    "content": [{"type": "text", "text": "Normalized cleanly."}]},
+        "type": "assistant", "uuid": "a1", "timestamp": "2026-09-01T10:00:01.000Z", "cwd": &deep,
+    })
+    .to_string();
+    home.claude(
+        ".claude",
+        &deep,
+        &id(1),
+        &[claude::user("check neon model", &deep), reply],
+    );
+    // Side-by-side layout (140 cols): full normalized model appears without weird truncation,
+    // and preview header keeps agent + model + started/active visible despite deep path.
+    let mut term = Term::sized(trove(&home, &[]), 30, 140);
+    term.expect("Normalized cleanly.");
+    let screen = term.screen();
+    assert!(screen.contains("gemini 4 neon"), "{screen}");
+    assert!(!screen.contains("gemini-4-neon…"), "{screen}");
+    assert!(screen.contains("started "), "{screen}");
+    assert!(screen.contains("active "), "{screen}");
+    assert!(screen.contains("payments-gateway"), "{screen}");
+    term.send(ESC);
+    assert_eq!(term.wait(), 0);
+
+    // Narrow layout without preview: shows archived badge when chat is archived.
+    let archived = home.project("old");
+    home.codex_archived(
+        ".codex",
+        &id(2),
+        &codex::session(&id(2), &archived, "archived chat", "Old reply."),
+    );
+    let mut term = Term::sized(trove(&home, &["archived"]), 10, 80);
+    term.expect(" · archived · ");
+    term.send(ESC);
+    assert_eq!(term.wait(), 0);
+}
+
+#[test]
+fn preview_scrolls_long_messages_with_alt_arrows() {
+    let home = Home::new();
+    fake_agents(&home);
+    let shop = home.project("shop");
+    let long_reply = (1..=14)
+        .map(|i| format!("detail line number {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    home.claude(
+        ".claude",
+        &shop,
+        &id(1),
+        &[
+            claude::user("explain every step", &shop),
+            claude::assistant(&long_reply, &shop),
+        ],
+    );
+    let mut term = Term::spawn(trove(&home, &[]));
+    term.expect("detail line number 01");
+    assert!(
+        !term.screen().contains("detail line number 14"),
+        "default summary shouldn't dump 14 lines:\n{}",
+        term.screen()
+    );
+    // Scroll down to expand and reveal the end of the long reply.
+    term.send(ALT_DOWN);
+    term.send(ALT_DOWN);
+    term.send(ALT_DOWN);
+    term.send(ALT_DOWN);
+    term.expect("detail line number 14");
+    // Scroll back up to return cleanly to the compact summary view (where line 14 hides again).
+    for _ in 0..8 {
+        term.send(ALT_UP);
+    }
+    term.expect("detail line number 01");
+    assert!(
+        !term.screen().contains("detail line number 14"),
+        "scrolling back up past top should return to summary:\n{}",
+        term.screen()
+    );
+    term.send(ESC);
+    assert_eq!(term.wait(), 0);
+
+    // Expanding during an active search anchors ON the matching turn instead of jumping past it.
+    let mut turns = Vec::new();
+    for i in 1..=10 {
+        turns.push(claude::user(&format!("opening chatter {i}"), &shop));
+        turns.push(claude::assistant(&format!("early answer {i}"), &shop));
+    }
+    turns.push(claude::user("find the unique needle_anchor here", &shop));
+    turns.push(claude::assistant("handled needle_anchor cleanly", &shop));
+    for i in 1..=6 {
+        turns.push(claude::user(&format!("later chatter {i}"), &shop));
+        turns.push(claude::assistant(&format!("later answer {i}"), &shop));
+    }
+    home.claude(".claude", &shop, &id(2), &turns);
+    let mut term = Term::spawn(trove(&home, &["needle_anchor"]));
+    term.expect("needle_anchor");
+    term.send(ALT_DOWN);
+    term.expect("find the unique needle_anchor here");
+    assert!(
+        term.screen().contains("find the unique needle_anchor here"),
+        "first Alt+Down should anchor on the match, not jump past it:\n{}",
+        term.screen()
+    );
     term.send(ESC);
     assert_eq!(term.wait(), 0);
 }

@@ -1,13 +1,13 @@
 use std::borrow::Cow;
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use percent_encoding::percent_decode_str;
-use serde::Deserialize;
 
 use super::{
-    Agent, Event, Format, Lines, Msg, Role, Store, Summary, clean, file_name, is_uuid, open_db,
-    prompt, timestamp, top_level_str,
+    Agent, Event, Format, Lines, Msg, Role, Store, Summary, Walk, clean, file_name,
+    is_schema_error, is_uuid, open_db, prompt, read_json_str, timestamp, walk_top_level,
 };
 use crate::env::Env;
 
@@ -59,35 +59,111 @@ impl Agent for Agy {
         Format::Lines(self)
     }
 
-    /// The chats' titles and folders are only in agy's database.
+    /// Titles, folders, and subagent flags live in `conversation_summaries.db`; archive flags live
+    /// in per-conversation `annotations/<id>.pbtxt` files.
     fn summary_files(&self, root: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
         let db = root.join("conversation_summaries.db");
-        if db.is_file() { vec![db] } else { Vec::new() }
+        if db.is_file() {
+            files.push(db);
+        }
+        if let Ok(entries) = fs::read_dir(root.join("annotations")) {
+            let mut notes: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| file_name(p).strip_suffix(".pbtxt").is_some_and(is_uuid))
+                .collect();
+            notes.sort();
+            files.extend(notes);
+        }
+        files
     }
 
-    fn summaries(&self, db: &Path) -> Option<Vec<(String, Summary)>> {
-        let conn = open_db(db)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT conversation_id, title, workspace_uris,
-                        COALESCE(parent_conversation_id, '') <> ''
-                 FROM conversation_summaries",
-            )
-            .ok()?;
-        let rows = stmt
-            .query_map([], |r| {
-                let title: Option<String> = r.get(1)?;
-                let uris: Option<String> = r.get(2)?;
-                let summary = Summary {
-                    title: title.as_deref().and_then(clean),
-                    auto_title: None,
-                    cwd: uris.as_deref().and_then(folder),
-                    hidden: r.get(3)?,
-                };
-                Ok((r.get(0)?, summary))
-            })
-            .ok()?;
-        rows.collect::<Result<_, _>>().ok()
+    fn summaries(&self, file: &Path) -> Option<Vec<(String, Summary)>> {
+        if let Some(id) = self.summary_session_id(file) {
+            let text = fs::read_to_string(file).ok()?;
+            // Proto3 omits default `archived: false` when rewritten, so absence means unarchived.
+            let archived = pbtxt_bool(&text, "archived").unwrap_or(false);
+            return Some(vec![(
+                id,
+                Summary {
+                    archived: Some(archived),
+                    ..Summary::default()
+                },
+            )]);
+        }
+        if file_name(file).ends_with(".pbtxt") {
+            return Some(Vec::new());
+        }
+        let conn = open_db(file)?;
+        let queries = [
+            "SELECT conversation_id, title, workspace_uris,
+                    COALESCE(parent_conversation_id, '') <> ''
+                        OR COALESCE(nesting_depth, 0) > 0
+                        OR COALESCE(source, '') = 'CORTEX_TRAJECTORY_SOURCE_SUBAGENT'
+             FROM conversation_summaries
+             WHERE conversation_id IS NOT NULL",
+            "SELECT conversation_id, title, workspace_uris,
+                    COALESCE(parent_conversation_id, '') <> ''
+                        OR COALESCE(nesting_depth, 0) > 0
+             FROM conversation_summaries
+             WHERE conversation_id IS NOT NULL",
+            "SELECT conversation_id, title, workspace_uris,
+                    COALESCE(parent_conversation_id, '') <> ''
+                        OR COALESCE(source, '') = 'CORTEX_TRAJECTORY_SOURCE_SUBAGENT'
+             FROM conversation_summaries
+             WHERE conversation_id IS NOT NULL",
+            "SELECT conversation_id, title, workspace_uris,
+                    COALESCE(parent_conversation_id, '') <> ''
+             FROM conversation_summaries
+             WHERE conversation_id IS NOT NULL",
+            "SELECT conversation_id, title, workspace_uris, 0
+             FROM conversation_summaries
+             WHERE conversation_id IS NOT NULL",
+        ];
+        for sql in queries {
+            let mut stmt = match conn.prepare(sql) {
+                Ok(stmt) => stmt,
+                Err(e) if is_schema_error(&e) => continue,
+                Err(_) => return None,
+            };
+            let rows = stmt
+                .query_map([], |r| {
+                    let title: Option<String> = r.get(1)?;
+                    let uris: Option<String> = r.get(2)?;
+                    let summary = Summary {
+                        title: title.as_deref().and_then(clean),
+                        auto_title: None,
+                        cwd: uris.as_deref().and_then(folder),
+                        hidden: r.get(3)?,
+                        archived: None,
+                    };
+                    Ok((r.get(0)?, summary))
+                })
+                .ok()?;
+            return rows.collect::<Result<_, _>>().ok();
+        }
+        None
+    }
+
+    fn removed_summaries(&self, file: &Path) -> Vec<(String, Summary)> {
+        let Some(id) = self.summary_session_id(file) else {
+            return Vec::new();
+        };
+        vec![(
+            id,
+            Summary {
+                archived: Some(false),
+                ..Summary::default()
+            },
+        )]
+    }
+
+    fn summary_session_id(&self, file: &Path) -> Option<String> {
+        file_name(file)
+            .strip_suffix(".pbtxt")
+            .filter(|id| is_uuid(id))
+            .map(str::to_owned)
     }
 
     fn resume(&self, id: &str, _file: &Path) -> Vec<String> {
@@ -102,35 +178,123 @@ impl Lines for Agy {
     }
 
     fn line(&self, line: &[u8]) -> Option<Event> {
-        // Most steps are tool calls and their output, skipped unread.
-        if !matches!(
-            top_level_str(line, b"type").as_deref(),
-            Some(b"USER_INPUT" | b"PLANNER_RESPONSE")
-        ) {
+        // Single-pass top-level scan: skips huge `thinking`, `tool_calls`, and `media` fields
+        // unread via SIMD instead of running serde over every PLANNER_RESPONSE.
+        let mut source: Option<Cow<'_, [u8]>> = None;
+        let mut kind: Option<Cow<'_, [u8]>> = None;
+        let mut created_at: Option<Cow<'_, [u8]>> = None;
+        let mut model: Option<Cow<'_, [u8]>> = None;
+        let mut content: Option<Cow<'_, [u8]>> = None;
+        if walk_top_level(line, |k, v_start| match k {
+            b"type" => {
+                let Some((val, end)) = read_json_str(line, v_start) else {
+                    return ControlFlow::Break(());
+                };
+                if !matches!(&*val, b"USER_INPUT" | b"PLANNER_RESPONSE") {
+                    return ControlFlow::Break(());
+                }
+                kind = Some(val);
+                ControlFlow::Continue(Some(end))
+            }
+            b"source" => {
+                let Some((val, end)) = read_json_str(line, v_start) else {
+                    return ControlFlow::Break(());
+                };
+                if !matches!(&*val, b"USER_EXPLICIT" | b"MODEL") {
+                    return ControlFlow::Break(());
+                }
+                source = Some(val);
+                ControlFlow::Continue(Some(end))
+            }
+            b"created_at" => {
+                if let Some((val, end)) = read_json_str(line, v_start) {
+                    created_at = Some(val);
+                    ControlFlow::Continue(Some(end))
+                } else {
+                    ControlFlow::Continue(None)
+                }
+            }
+            b"model" => {
+                if let Some((val, end)) = read_json_str(line, v_start) {
+                    model = Some(val);
+                    ControlFlow::Continue(Some(end))
+                } else {
+                    ControlFlow::Continue(None)
+                }
+            }
+            b"content" => {
+                if let Some((val, end)) = read_json_str(line, v_start) {
+                    content = Some(val);
+                    ControlFlow::Continue(Some(end))
+                } else {
+                    ControlFlow::Continue(None)
+                }
+            }
+            _ => ControlFlow::Continue(None),
+        }) != Walk::Done
+        {
             return None;
         }
-        let step: Step = serde_json::from_slice(line).ok()?;
-        let content = step.content.as_deref().unwrap_or_default();
-        let (role, text) = match (&*step.source, &*step.kind) {
-            ("USER_EXPLICIT", "USER_INPUT") => (Role::User, request(content)),
-            ("MODEL", "PLANNER_RESPONSE") => (Role::Assistant, clean(content)),
+        let content_str = content
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or_default();
+        let (role, text) = match (source.as_deref(), kind.as_deref()) {
+            (Some(b"USER_EXPLICIT"), Some(b"USER_INPUT")) => (Role::User, request(content_str)),
+            (Some(b"MODEL"), Some(b"PLANNER_RESPONSE")) => (Role::Assistant, clean(content_str)),
             _ => return None,
         };
-        let model = step.model.as_deref().and_then(clean);
+        let model = model
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(clean);
         let Some(text) = text else {
             return (role == Role::Assistant)
                 .then_some(model)
                 .flatten()
                 .map(Event::Model);
         };
+        let at = created_at
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(timestamp);
         Some(Event::Msg(Msg {
             role,
             text,
-            at: step.created_at.as_deref().and_then(timestamp),
+            at,
             model,
             folder: None,
         }))
     }
+}
+
+/// Top-level boolean field in a prototext (`.pbtxt`) annotation file, e.g. `archived: true`.
+fn pbtxt_bool(text: &str, key: &str) -> Option<bool> {
+    let mut found = None;
+    for line in text.lines() {
+        if line.starts_with([' ', '\t']) {
+            continue;
+        }
+        let Some(rest) = line
+            .strip_prefix(key)
+            .and_then(|r| r.trim_start().strip_prefix(':'))
+        else {
+            continue;
+        };
+        let val = rest
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches([';', ','])
+            .trim();
+        match val {
+            "true" => found = Some(true),
+            "false" => found = Some(false),
+            _ => {}
+        }
+    }
+    found
 }
 
 /// agy wraps what was typed in `<USER_REQUEST>` and follows it with context of its own.
@@ -171,20 +335,6 @@ fn strip_windows_uri_slash(path: &str) -> &str {
     path
 }
 
-#[derive(Deserialize)]
-struct Step<'a> {
-    #[serde(borrow)]
-    source: Cow<'a, str>,
-    #[serde(rename = "type", borrow)]
-    kind: Cow<'a, str>,
-    #[serde(borrow)]
-    created_at: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    model: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    content: Option<Cow<'a, str>>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,12 +352,25 @@ mod tests {
         assert_eq!(msg(user), Some((Role::User, "fix checkout".into())));
         let settings = r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","model":"should-ignore","content":"<USER_SETTINGS_CHANGE>mode</USER_SETTINGS_CHANGE>"}"#;
         assert!(Agy.line(settings.as_bytes()).is_none());
-        let reply = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Patched the cart.","model":"gemini-4"}"#;
+        let implicit = r#"{"step_index":1,"source":"USER_IMPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>auto</USER_REQUEST>"}"#;
+        assert!(Agy.line(implicit.as_bytes()).is_none());
+        let reply = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Patched the cart.","model":"gemini-4-neon-xhigh","thinking":"lots of thought"}"#;
+        let Some(Event::Msg(m)) = Agy.line(reply.as_bytes()) else {
+            panic!()
+        };
         assert_eq!(
-            msg(reply),
-            Some((Role::Assistant, "Patched the cart.".into()))
+            (m.role, m.text.as_str(), m.model.as_deref()),
+            (
+                Role::Assistant,
+                "Patched the cart.",
+                Some("gemini-4-neon-xhigh")
+            )
         );
-        let tool_call = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4","tool_calls":[{"name":"shell"}]}"#;
+        assert_eq!(
+            Agy.model_label("gemini-4-neon-xhigh"),
+            "gemini 4 neon xhigh"
+        );
+        let tool_call = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4","thinking":"very long","tool_calls":[{"name":"shell"}]}"#;
         assert!(matches!(Agy.line(tool_call.as_bytes()), Some(Event::Model(m)) if m == "gemini-4"));
         let output = r#"{"step_index":4,"source":"MODEL","type":"GENERIC","content":"{\"type\":\"USER_INPUT\"}"}"#;
         assert!(Agy.line(output.as_bytes()).is_none());
@@ -235,6 +398,34 @@ mod tests {
             r#"{{"step_index":8,"source":"MODEL","type":"GENERIC","meta":{{"type":"USER_INPUT"}},"content":"{pad}"}}"#
         );
         assert!(Agy.line(huge_noise.as_bytes()).is_none());
+        // Truncated/malformed lines are rejected instead of emitting partial messages/models.
+        assert!(
+            Agy.line(
+                br#"{"type":"PLANNER_RESPONSE","source":"MODEL","content":"hi","thinking":"unterminated"#
+            )
+            .is_none()
+        );
+        assert!(
+            Agy.line(
+                br#"{"type":"PLANNER_RESPONSE","source":"MODEL","model":"gemini-4","content":"unterminated"#
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn pbtxt_annotations() {
+        assert_eq!(pbtxt_bool("archived: true\n", "archived"), Some(true));
+        assert_eq!(
+            pbtxt_bool("archived: true # inline note\n", "archived"),
+            Some(true)
+        );
+        assert_eq!(pbtxt_bool("archived: true;\n", "archived"), Some(true));
+        assert_eq!(
+            pbtxt_bool("title: \"Fix\"\narchived: false\n", "archived"),
+            Some(false)
+        );
+        assert_eq!(pbtxt_bool("title: \"Fix\"\n", "archived"), None);
     }
 
     #[test]

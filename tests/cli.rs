@@ -231,6 +231,19 @@ fn show_prints_whole_chats_in_the_order_given() {
         (chat["id"].as_str(), chat.get("matches")),
         (Some(&*id(1)), None)
     );
+
+    // Archived chats report `archived: yes` in `--show`.
+    home.codex_archived(
+        ".codex",
+        &id(3),
+        &codex::session(&id(3), &shop, "old migration", "Done."),
+    );
+    let archived_show = stdout(&home.trove().args(["--show", &id(3)]).output().unwrap());
+    assert!(archived_show.contains("archived: yes\n"), "{archived_show}");
+    assert!(
+        archived_show.contains("agent: codex (gpt-6 astra)\n"),
+        "{archived_show}"
+    );
 }
 
 #[test]

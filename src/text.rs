@@ -313,6 +313,63 @@ pub fn cut(chars: &[(char, Look)], width: usize) -> Chars {
     truncate_with_ellipsis(chars, width)
 }
 
+/// Like `cut`, but trims trailing separators (` `, `-`, `.`, `/`, `_`) before `…` so compact
+/// labels never end in `…` right after punctuation (e.g. `gemini-3-pro-…` → `gemini-3-pro…`).
+pub fn cut_clean(chars: &[(char, Look)], width: usize) -> Chars {
+    if self::width(chars) <= width {
+        return chars.to_vec();
+    }
+    if width == 0 {
+        return Chars::new();
+    }
+    let mut out = Chars::new();
+    let mut w = 0;
+    for &(c, look) in chars {
+        let cw = c.width().unwrap_or(0);
+        if w + cw + 1 > width {
+            break;
+        }
+        out.push((c, look));
+        w += cw;
+    }
+    let sep = |c: char| matches!(c, ' ' | '-' | '.' | '/' | '_');
+    if out.iter().any(|&(c, _)| !sep(c)) {
+        while out.last().is_some_and(|&(c, _)| sep(c)) {
+            out.pop();
+        }
+    }
+    out.push(ELLIPSIS);
+    out
+}
+
+/// Keeps the end of `chars` within `width` columns, prefixed with `…` when it overflows.
+pub fn cut_left(chars: &[(char, Look)], width: usize) -> Chars {
+    if self::width(chars) <= width {
+        return chars.to_vec();
+    }
+    if width == 0 {
+        return Chars::new();
+    }
+    let mut used = 1; // leading ellipsis
+    let mut start = chars.len();
+    for (i, &(c, _)) in chars.iter().enumerate().rev() {
+        let cw = c.width().unwrap_or(0);
+        // Wait for a base character so combining marks don't get orphaned onto the leading `…`.
+        if cw == 0 {
+            continue;
+        }
+        if used + cw > width {
+            break;
+        }
+        used += cw;
+        start = i;
+    }
+    let mut out = Vec::with_capacity(chars.len() - start + 1);
+    out.push(ELLIPSIS);
+    out.extend_from_slice(&chars[start..]);
+    out
+}
+
 pub fn continued(line: &[(char, Look)], width: usize) -> Chars {
     if width == 0 {
         return Chars::new();
@@ -479,6 +536,27 @@ mod tests {
         assert_eq!(
             plain(&continued(&marked("0123456789", &none), 10)),
             "012345678…"
+        );
+        assert_eq!(
+            plain(&cut_clean(&marked("gemini-3-pro-high", &none), 14)),
+            "gemini-3-pro…"
+        );
+        assert_eq!(
+            plain(&cut_clean(&marked("gemini 4 neon high", &none), 15)),
+            "gemini 4 neon…"
+        );
+        assert_eq!(
+            plain(&cut_clean(&marked("gpt-5.3 codex", &none), 13)),
+            "gpt-5.3 codex"
+        );
+        assert_eq!(
+            plain(&cut_left(&marked("~/a/b/projects/checkout", &none), 15)),
+            "…jects/checkout"
+        );
+        assert_eq!(plain(&cut_left(&marked("abce\u{0301}fg", &none), 3)), "…fg");
+        assert_eq!(
+            plain(&cut_left(&marked("abce\u{0301}fg", &none), 4)),
+            "…e\u{0301}fg"
         );
     }
 

@@ -13,14 +13,14 @@ use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, ToSql, params, params_from_iter,
 };
 
-use crate::agents::{AGENTS, Agent, Database, Format, Lines, Role, Summary, open_db};
+use crate::agents::{Agent, Database, Format, Lines, Role, Summary, open_db};
 use crate::discover::{self, Found, file_mtime_ino};
 use crate::display::strip_home;
 use crate::env::Env;
 use crate::parse::{self, Block, Parsed, State};
 
 /// Bump when parsing changes, so existing indexes are rebuilt.
-const VERSION: &str = "16";
+const VERSION: &str = "17";
 /// Lines longer than this are skipped: compacted history and tool output, not chat text.
 const BLOCK: usize = 8 << 20;
 /// How much of the end of what was read must be unchanged for a file to count as grown.
@@ -266,6 +266,13 @@ fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
+fn get_summary_meta(conn: &Connection) -> Result<HashMap<String, String>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT k, v FROM meta WHERE k >= 'summary:' AND k < 'summary;'")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
@@ -456,7 +463,7 @@ fn refresh_mode(
     let (mut jobs, databases) = plan_files(conn, disc.files, &mut known)?;
     let mut prints = plan_databases(conn, databases, &mut known, &mut jobs)?;
 
-    let mut summaries = SummaryLoader::prepare(conn, disc.summary_files, &jobs)?;
+    let mut summaries = SummaryLoader::prepare(conn, disc.summary_files, &jobs, progress)?;
     summaries.mark_pre_hidden(&mut jobs);
     if progress.is_cancelled() {
         return Ok(());
@@ -536,8 +543,9 @@ fn plan_files(
             Some(k) => {
                 // Phase 1 placeholders carry `mtime_ns < 0`, guaranteeing they never match a real
                 // file (even on Windows where `ino == 0`) and skip reading empty `state`.
+                // A chat in an active store may still be marked `archived` via summary files.
                 let same_file =
-                    k.mtime_ns >= 0 && k.ino == found.ino && k.archived == found.archived;
+                    k.mtime_ns >= 0 && k.ino == found.ino && (!found.archived || k.archived);
                 if same_file && k.size == found.size && k.mtime_ns == found.mtime_ns {
                     continue;
                 }
@@ -615,14 +623,41 @@ fn plan_databases(
     Ok(prints)
 }
 
-/// Tracks per-agent summary files: loads upfront when changed or when fresh chats exist, loads
-/// lazily before writing if a chat resets in place, and invalidates fingerprints on read failure
-/// or removal so nothing is permanently missed.
+struct PendingSummaryFile {
+    idx: usize,
+    path: PathBuf,
+    key: String,
+    sid_hint: Option<String>,
+}
+
+struct PendingAgentSummaries {
+    agent: &'static dyn Agent,
+    /// Unread summary files, deferred until a chat resets in place.
+    unread: Vec<PendingSummaryFile>,
+    /// Already-read summary files kept only while `unread` is non-empty so late merges preserve
+    /// strict discovery-order precedence.
+    read: Vec<(usize, Vec<(String, Summary)>)>,
+    /// Removed-file fallback summaries (lowest precedence) for this agent.
+    removed: Vec<(String, Summary)>,
+}
+
+/// Tracks per-file summary fingerprints: only changed summary files are read and applied on
+/// incremental updates (O(changed) instead of O(all summary files)), while unchanged files load
+/// lazily only when a chat is freshly indexed or rewritten in place.
 struct SummaryLoader {
+    /// Merged summaries available for fresh/reset `Writer::apply` calls.
     loaded: SummaryMap,
-    pending: HashMap<&'static str, (&'static dyn Agent, Vec<PathBuf>, String)>,
-    changed: HashSet<&'static str>,
+    /// Summaries for sessions touched by changed or removed summary files, applied via
+    /// `apply_summaries` in strict discovery order.
+    changed: SummaryMap,
+    /// Unchanged summary files deferred until a chat actually resets in place.
+    pending: HashMap<&'static str, PendingAgentSummaries>,
+    /// Meta keys of existing files that failed to read transiently (cleared immediately so they
+    /// retry even if this refresh is cancelled mid-way).
     invalidations: Vec<String>,
+    /// Meta keys of deleted summary files, cleared atomically inside `finish()` alongside their
+    /// `removed_summaries` updates.
+    remove_meta: Vec<String>,
     save_meta: Vec<(String, String)>,
 }
 
@@ -631,6 +666,7 @@ impl SummaryLoader {
         conn: &Connection,
         files: Vec<(&'static dyn Agent, PathBuf)>,
         jobs: &[Job],
+        progress: &Progress,
     ) -> Result<Self> {
         let mut groups: Vec<(&'static dyn Agent, Vec<PathBuf>)> = Vec::new();
         for (agent, file) in files {
@@ -640,63 +676,232 @@ impl SummaryLoader {
                 groups.push((agent, vec![file]));
             }
         }
-        let present: HashSet<&'static str> = groups.iter().map(|(a, _)| a.name()).collect();
-        let mut invalidations = Vec::new();
-        for agent in AGENTS {
-            let name = agent.name();
-            if !present.contains(name) {
-                let key = format!("summary:{name}");
-                if get_meta(conn, &key)?.is_some() {
-                    invalidations.push(key);
-                }
-            }
+        let stored = get_summary_meta(conn)?;
+        let mut active_keys: HashSet<String> = HashSet::new();
+
+        struct SummaryFileState {
+            idx: usize,
+            path: PathBuf,
+            key: String,
+            fp: String,
+            is_changed: bool,
+            sid_hint: Option<String>,
         }
 
-        let mut need_summary: HashSet<&'static str> = HashSet::new();
+        // Collect all active keys up front so we know which stored summary files were deleted.
+        let mut group_meta: Vec<(&'static dyn Agent, Vec<SummaryFileState>)> =
+            Vec::with_capacity(groups.len());
+        for (agent, files) in groups {
+            let name = agent.name();
+            let mut items = Vec::with_capacity(files.len());
+            for (idx, path) in files.into_iter().enumerate() {
+                if progress.is_cancelled() {
+                    return Ok(SummaryLoader::empty());
+                }
+                let key = summary_meta_key(name, &path);
+                let fp = fingerprint(&fingerprint_paths(&path));
+                active_keys.insert(key.clone());
+                let is_changed = stored.get(&key).map(String::as_str) != Some(fp.as_str());
+                let sid_hint = agent.summary_session_id(&path);
+                items.push(SummaryFileState {
+                    idx,
+                    path,
+                    key,
+                    fp,
+                    is_changed,
+                    sid_hint,
+                });
+            }
+            group_meta.push((agent, items));
+        }
+
+        // Gather removed summary files and ask each agent for any reset updates (e.g. unarchiving).
+        let mut remove_meta = Vec::new();
+        let mut removed_by_agent: HashMap<&'static str, Vec<(String, Summary)>> = HashMap::new();
+        for key in stored.keys() {
+            if active_keys.contains(key) {
+                continue;
+            }
+            if let Some((agent_name, path)) = parse_summary_meta_key(key)
+                && let Some(agent) = crate::agents::by_name(agent_name)
+            {
+                let resets = agent.removed_summaries(Path::new(path));
+                if !resets.is_empty() {
+                    removed_by_agent
+                        .entry(agent.name())
+                        .or_default()
+                        .extend(resets);
+                }
+            }
+            remove_meta.push(key.clone());
+        }
+
+        // Track which fresh/reset sessions exist per agent so per-session sidecars are only read
+        // for those sessions (instead of all N sidecars when 1 new chat appears).
+        let mut fresh_sids: HashMap<&'static str, HashSet<String>> = HashMap::new();
+        let mut has_unknown_fresh: HashSet<&'static str> = HashSet::new();
         for job in jobs {
             let is_new_or_reset = job.id.is_none()
                 || matches!(
                     &job.source,
                     Source::File { prev: None, .. } | Source::Database { .. }
                 );
-            if is_new_or_reset {
-                need_summary.insert(job.agent.name());
+            if !is_new_or_reset {
+                continue;
+            }
+            let name = job.agent.name();
+            match &job.source {
+                Source::File { lines, found, .. } => {
+                    if let Some(sid) = lines.session_id(&found.path) {
+                        fresh_sids.entry(name).or_default().insert(sid);
+                    } else {
+                        has_unknown_fresh.insert(name);
+                    }
+                }
+                Source::Database { .. } => {
+                    fresh_sids.entry(name).or_default().insert(job.chat.clone());
+                }
             }
         }
 
         let mut loaded: SummaryMap = HashMap::new();
+        let mut changed: SummaryMap = HashMap::new();
         let mut pending = HashMap::new();
-        let mut changed_agents = HashSet::new();
+        let mut invalidations = Vec::new();
         let mut save_meta = Vec::new();
-        for (agent, files) in groups {
+
+        for (agent, files_with_hints) in group_meta {
+            if progress.is_cancelled() {
+                return Ok(SummaryLoader::empty());
+            }
             let name = agent.name();
-            let paths: Vec<PathBuf> = files.iter().flat_map(|f| fingerprint_paths(f)).collect();
-            let fp = fingerprint(&paths);
-            let key = format!("summary:{name}");
-            let changed = get_meta(conn, &key)?.as_deref() != Some(&fp);
-            if changed || need_summary.contains(name) {
-                let (summaries, complete) = read_agent_summaries(agent, &files);
-                loaded.insert(name, summaries);
-                if changed {
-                    changed_agents.insert(name);
+            let removed = removed_by_agent.remove(name).unwrap_or_default();
+            let agent_fresh = fresh_sids.get(name);
+            let unknown_fresh = has_unknown_fresh.contains(name);
+            let any_fresh = unknown_fresh || agent_fresh.is_some_and(|s| !s.is_empty());
+
+            let any_multi_changed = files_with_hints
+                .iter()
+                .any(|f| f.is_changed && f.sid_hint.is_none());
+            let max_per_session_changed = files_with_hints
+                .iter()
+                .filter(|f| f.is_changed && f.sid_hint.is_some())
+                .map(|f| f.idx)
+                .max();
+            let mut changed_hint_sids: HashSet<String> = files_with_hints
+                .iter()
+                .filter(|f| f.is_changed)
+                .filter_map(|f| f.sid_hint.clone())
+                .collect();
+            for (sid, _) in &removed {
+                changed_hint_sids.insert(sid.clone());
+            }
+
+            let mut read_files: Vec<(usize, Vec<(String, Summary)>)> = Vec::new();
+            let mut unread_files: Vec<PendingSummaryFile> = Vec::new();
+            let mut touched_sids: HashSet<String> =
+                removed.iter().map(|(sid, _)| sid.clone()).collect();
+
+            for f in files_with_hints {
+                if progress.is_cancelled() {
+                    return Ok(SummaryLoader::empty());
                 }
-                if complete && changed {
-                    save_meta.push((key, fp));
-                } else if !complete && !changed {
-                    // Force a retry next run even though the file's fingerprint didn't move.
-                    invalidations.push(key);
+                let need_now = f.is_changed
+                    || match &f.sid_hint {
+                        None => {
+                            any_multi_changed
+                                || any_fresh
+                                || max_per_session_changed.is_some_and(|m| f.idx > m)
+                        }
+                        Some(sid) => {
+                            unknown_fresh
+                                || changed_hint_sids.contains(sid)
+                                || agent_fresh.is_some_and(|s| s.contains(sid))
+                        }
+                    };
+                if !need_now {
+                    unread_files.push(PendingSummaryFile {
+                        idx: f.idx,
+                        path: f.path,
+                        key: f.key,
+                        sid_hint: f.sid_hint,
+                    });
+                    continue;
                 }
-            } else {
-                pending.insert(name, (agent, files, key));
+                match agent.summaries(&f.path) {
+                    Some(list) => {
+                        if f.is_changed {
+                            for (sid, _) in &list {
+                                touched_sids.insert(sid.clone());
+                            }
+                            save_meta.push((f.key, f.fp));
+                        }
+                        read_files.push((f.idx, list));
+                    }
+                    None => {
+                        if stored.contains_key(&f.key) {
+                            invalidations.push(f.key);
+                        }
+                    }
+                }
+            }
+
+            // Merge in strict ascending discovery order (removed defaults first, then active files).
+            let full_map = merge_in_order(&removed, &read_files);
+            if !touched_sids.is_empty() {
+                let mut changed_map = HashMap::with_capacity(touched_sids.len());
+                for sid in touched_sids {
+                    if let Some(s) = full_map.get(&sid) {
+                        changed_map.insert(sid, s.clone());
+                    }
+                }
+                if !changed_map.is_empty() {
+                    changed.insert(name, changed_map);
+                }
+            }
+            if !full_map.is_empty() {
+                loaded.insert(name, full_map);
+            }
+            if !unread_files.is_empty() {
+                pending.insert(
+                    name,
+                    PendingAgentSummaries {
+                        agent,
+                        unread: unread_files,
+                        read: read_files,
+                        removed,
+                    },
+                );
             }
         }
+
+        // Apply removed-file resets for agents that no longer have any active summary files.
+        for (name, removed) in removed_by_agent {
+            let map = merge_in_order(&removed, &[]);
+            if !map.is_empty() {
+                changed.insert(name, map);
+            }
+        }
+
         Ok(SummaryLoader {
             loaded,
+            changed,
             pending,
-            changed: changed_agents,
             invalidations,
+            remove_meta,
             save_meta,
         })
+    }
+
+    fn empty() -> Self {
+        SummaryLoader {
+            loaded: HashMap::new(),
+            changed: HashMap::new(),
+            pending: HashMap::new(),
+            invalidations: Vec::new(),
+            remove_meta: Vec::new(),
+            save_meta: Vec::new(),
+        }
     }
 
     fn mark_pre_hidden(&self, jobs: &mut [Job]) {
@@ -729,13 +934,47 @@ impl SummaryLoader {
         Ok(())
     }
 
-    fn ensure_loaded(&mut self, agent_name: &'static str, w: &mut Writer<'_>) -> Result<()> {
-        if let Some((agent, files, key)) = self.pending.remove(agent_name) {
-            let (summaries, complete) = read_agent_summaries(agent, &files);
-            self.loaded.insert(agent_name, summaries);
-            if !complete {
-                w.delete_meta(&key)?;
+    fn ensure_loaded(
+        &mut self,
+        agent_name: &'static str,
+        sid: Option<&str>,
+        w: &mut Writer<'_>,
+    ) -> Result<()> {
+        let Some(p) = self.pending.get_mut(agent_name) else {
+            return Ok(());
+        };
+        let mut to_load = Vec::new();
+        let mut keep = Vec::new();
+        for f in p.unread.drain(..) {
+            let relevant = match (&f.sid_hint, sid) {
+                (None, _) | (_, None) => true,
+                (Some(hint), Some(target)) => hint == target,
+            };
+            if relevant {
+                to_load.push(f);
+            } else {
+                keep.push(f);
             }
+        }
+        p.unread = keep;
+        if to_load.is_empty() {
+            return Ok(());
+        }
+        for f in to_load {
+            match p.agent.summaries(&f.path) {
+                Some(list) => p.read.push((f.idx, list)),
+                None => w.delete_meta(&f.key)?,
+            }
+        }
+        p.read.sort_by_key(|(idx, _)| *idx);
+        let merged = merge_in_order(&p.removed, &p.read);
+        if merged.is_empty() {
+            self.loaded.remove(agent_name);
+        } else {
+            self.loaded.insert(agent_name, merged);
+        }
+        if p.unread.is_empty() {
+            self.pending.remove(agent_name);
         }
         Ok(())
     }
@@ -745,12 +984,13 @@ impl SummaryLoader {
     }
 
     fn finish(&mut self, w: &mut Writer<'_>) -> Result<()> {
-        for &name in &self.changed {
-            if let Some(by_sid) = self.loaded.get(name)
-                && !by_sid.is_empty()
-            {
+        for (&name, by_sid) in &self.changed {
+            if !by_sid.is_empty() {
                 w.apply_summaries(name, by_sid)?;
             }
+        }
+        for key in self.remove_meta.drain(..) {
+            w.delete_meta(&key)?;
         }
         for (key, fp) in self.save_meta.drain(..) {
             w.set_meta(&key, &fp)?;
@@ -759,23 +999,28 @@ impl SummaryLoader {
     }
 }
 
-fn read_agent_summaries(
-    agent: &'static dyn Agent,
-    files: &[PathBuf],
-) -> (HashMap<String, Summary>, bool) {
-    let mut summaries: HashMap<String, Summary> = HashMap::new();
-    let mut complete = true;
-    for file in files {
-        match agent.summaries(file) {
-            Some(list) => {
-                for (sid, s) in list {
-                    summaries.entry(sid).or_default().merge(s);
-                }
-            }
-            None => complete = false,
+fn summary_meta_key(agent: &str, file: &Path) -> String {
+    format!("summary:{agent}:{}", file.display())
+}
+
+fn parse_summary_meta_key(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix("summary:")?.split_once(':')
+}
+
+fn merge_in_order(
+    removed: &[(String, Summary)],
+    read_files: &[(usize, Vec<(String, Summary)>)],
+) -> HashMap<String, Summary> {
+    let mut out: HashMap<String, Summary> = HashMap::new();
+    for (sid, s) in removed {
+        out.entry(sid.clone()).or_default().merge(s.clone());
+    }
+    for (_, list) in read_files {
+        for (sid, s) in list {
+            out.entry(sid.clone()).or_default().merge(s.clone());
         }
     }
-    (summaries, complete)
+    out
 }
 
 /// Fast head+tail metadata pass over brand-new chat files when at least one large new file is
@@ -1029,7 +1274,11 @@ fn run_jobs(
             };
             let fresh = job.id.is_none() || !out.appended;
             if fresh {
-                summaries.ensure_loaded(job.agent.name(), w)?;
+                summaries.ensure_loaded(
+                    job.agent.name(),
+                    out.parsed.sid.as_deref().filter(|s| !s.is_empty()),
+                    w,
+                )?;
             }
             w.apply(job, out, summaries.get(job.agent.name()))?;
             wrote = true;
@@ -1456,6 +1705,7 @@ impl<'c> Writer<'c> {
         let n_messages = p.messages.len() as i64;
 
         let fresh = job.id.is_none() || !appended;
+        let mut archived = stamp.archived;
         if fresh && let Some(s) = summaries.and_then(|m| m.get(&sid)) {
             if let Some(t) = &s.title {
                 title = t.clone();
@@ -1467,13 +1717,16 @@ impl<'c> Writer<'c> {
                 cwd = c.clone();
             }
             hidden |= s.hidden;
+            if let Some(a) = s.archived {
+                archived = a;
+            }
         }
 
         let ino = stamp.ino as i64;
         let size = stamp.size as i64;
         let offset = stamp.offset as i64;
         let fields: [&dyn ToSql; 19] = [
-            &stamp.archived,
+            &archived,
             &sid,
             &cwd,
             &title,
@@ -1531,7 +1784,7 @@ impl<'c> Writer<'c> {
                      WHERE id = ?1"
                 } else {
                     "UPDATE sessions SET
-                        archived = ?2,
+                        archived = archived OR ?2,
                         sid = CASE WHEN ?3 <> '' THEN ?3 ELSE sid END,
                         cwd = CASE WHEN ?4 <> '' THEN ?4 ELSE cwd END,
                         title = CASE WHEN ?5 <> '' THEN ?5 ELSE title END,
@@ -1654,15 +1907,24 @@ impl<'c> Writer<'c> {
              SET title = COALESCE(?3, title),
                  auto_title = COALESCE(?4, auto_title),
                  cwd = COALESCE(?5, cwd),
-                 hidden = hidden OR ?6
+                 hidden = hidden OR ?6,
+                 archived = COALESCE(?7, archived)
              WHERE agent = ?1 AND sid = ?2
-                AND (title, auto_title, cwd, hidden)
-                    <> (COALESCE(?3, title), COALESCE(?4, auto_title), COALESCE(?5, cwd), hidden OR ?6)
+                AND (title, auto_title, cwd, hidden, archived)
+                    <> (COALESCE(?3, title), COALESCE(?4, auto_title), COALESCE(?5, cwd), hidden OR ?6, COALESCE(?7, archived))
              RETURNING id",
         )?;
         for (sid, s) in by_sid {
             let ids = update.query_map(
-                params![agent, sid, s.title, s.auto_title, s.cwd, s.hidden],
+                params![
+                    agent,
+                    sid,
+                    s.title,
+                    s.auto_title,
+                    s.cwd,
+                    s.hidden,
+                    s.archived
+                ],
                 |r| r.get::<_, i64>(0),
             )?;
             for id in ids {

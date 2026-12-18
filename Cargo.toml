@@ -7,7 +7,7 @@ description = "Find and resume coding agent chats: Claude Code, Codex, OpenCode,
 license = "MIT"
 repository = "https://github.com/Tankenstein/trove"
 readme = "README.md"
-exclude = ["docs/"]
+exclude = ["docs/", ".github/"]
 keywords = ["claude", "codex", "opencode", "cli", "tui"]
 categories = ["command-line-utilities"]
 
